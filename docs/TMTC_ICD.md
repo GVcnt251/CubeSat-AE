@@ -8,7 +8,7 @@ As duas são verificadas uma contra a outra em `sim/test_protocol.py` (20 verifi
 
 | | |
 |---|---|
-| Wi-Fi (por omissão) | UDP; o cubo escuta na porta `CONFIG_CUBE_GS_PORT` (5000). **1 trama por datagrama.** A estação de terra envia o primeiro TC (ex.: `PING`); o cubo aprende o endereço de origem e envia a telemetria para lá. |
+| Wi-Fi (por omissão) | UDP; o cubo escuta na porta `CONFIG_CUBE_GS_PORT` (5000). Cada TC ocupa um datagrama. O cubo pode agrupar várias tramas `TM_IMG` completas num datagrama. A estação de terra envia o primeiro TC (ex.: `PING`); o cubo aprende o endereço de origem e envia a telemetria para lá. |
 | USB-série | Fluxo de bytes (921600 8N1). O *parser* ressincroniza pelo `SYNC`. |
 | Ordem de bytes | *Little-endian*. `float` = IEEE-754 binário32. |
 | Unidades na ligação | **graus, graus/s, rpm, N·m, V** (legíveis por humanos). O núcleo trabalha em SI/radianos; a conversão é feita em `cc_proto.c`. |
@@ -99,6 +99,7 @@ A imagem é a de 320×240 reduzida 4×4 por média (80×60, 4800 B), em ordem de
 | 0x86 | `TC_SET_GAIN` | `u8 id · f32 valor` | ver tabela 4.1 |
 | 0x87 | `TC_STREAM_CFG` | `u8 state_hz · u8 vision_hz · u8 img_every` | 0 desliga; `img_every` = enviar 1 imagem a cada N |
 | 0x88 | `TC_RECAL` | — | volta a CALIB (**cubo parado**: ~1.5 s) |
+| 0x8A | `TC_TRACK_KEEPALIVE` | — | renova a autorização de TRACK contínuo por 450 ms na versão real compatível. Só aceita pedidos do cliente que iniciou TRACK. |
 
 ### 4.1 Ganhos (`TC_SET_GAIN`)
 
@@ -136,7 +137,7 @@ A imagem é a de 320×240 reduzida 4×4 por média (80×60, 4800 B), em ordem de
 Gerada por `core/src/moteus_proto.c`, conforme a documentação oficial (`protocol/can.md`, `protocol/registers.md`); validada em PC com a resposta de exemplo da documentação.
 
 * ID CAN: `(origem | 0x80 se pede resposta) << 8 | destino`. Cubo = 0, moteus = `CONFIG_CUBE_MOTEUS_ID`. A resposta vem com o ID `moteus << 8 | 0`.
-* Comando (48 bytes, preenchido com NOP `0x50`): `01 00 0a` (modo = posição) · `0c 06 20` + 6 *floats* nos registos 0x020..0x025 (posição = **NaN** ⇒ controlo de velocidade, velocidade em rev/s, *feed-forward* 0, kp/kd = 1, binário máximo) · `0d 29` + *float* (limite de aceleração, rev/s²) · pedido de estado `11 00 · 1f 01 · 13 0d`.
+* Comando (48 bytes, preenchido com NOP `0x50`): `01 00 0a` (modo = posição) · `0c 06 20` + 6 *floats* nos registos 0x020..0x025 (posição = **NaN** ⇒ controlo de velocidade, velocidade em rev/s, *feed-forward* 0, kp/kd = 1, binário máximo) · `0d 29` + *float* (limite de aceleração, rev/s²) · pedido de estado `11 00 · 1f 01 · 13 0d · 1d 04`.
 * Conforme o guia *Control Modes* do moteus, em modo velocidade convém configurar `servo.max_position_slip` com um valor finito e ligar um *watchdog* no moteus (`servo.default_timeout_s`) para que a roda pare se o firmware bloquear.
 
 
@@ -187,3 +188,11 @@ Esta extensão só existe no servidor de PC; não altera TM_STATE/TM_VISION nem 
 - cc_set_gimbal_unload ativa explicitamente a rotina no adaptador de simulação do gimbal. A configuração por defeito do núcleo tem a rotina desligada: um sistema isolado sem apoio/atrito externo não descarrega momento desta forma. A rotina usa deslocamento limitado a 0,021817 rad, avanço lento de 0,01 rad/s e retorno limitado da referência, sem reposição de estados físicos. Ativa acima de 65% de wheel_lim e termina abaixo de 45%, após retornar a referência.
 - cc_set_search_limits permite ao adaptador limitar a procura de pitch a 15°/20° (alvo conhecido/desconhecido). Guinada usa 20°/160°. A direção inverte ao atingir o limite e o filtro de referência mantém o limite de aceleração.
 - A integração da malha de velocidade é suspensa durante movimento imposto fora da gama controlável ou movimento rápido oposto à referência. A proteção condicional de saturação do comando mantém-se.
+
+## 13. Rodas manuais por Wi-Fi
+
+O separador **Rodas** da estação usa o protocolo UDP existente. O firmware anuncia a funcionalidade quando compilado com `-D CUBE_WHEEL_MANUAL=ON` e `-D CUBE_TRACK_LIVE=ON`. Os limites deste modo no firmware são ±120 rpm e ±0,10 N·m.
+
+- `TC_WHEEL_MANUAL` (0x8C): arma uma roda parada a partir de IDLE com `<BB` (eixo 0–2, modo 0 para velocidade ou 1 para binário). Armar deixa a referência a zero.
+- Atualizações do mesmo comando usam `<BBf` (eixo, modo, valor com sinal em rpm ou N·m). O firmware exige a mesma origem UDP, sequência crescente e uma sessão ainda ativa. A estação atualiza a cada 120 ms enquanto o botão está premido. `TC_SET_MODE=IDLE` pede a paragem. A sessão expira ao fim de 450 ms sem atualização e cada comando no moteus tem watchdog de 120 ms.
+- `TM_WHEEL_DIAGNOSTICS` (0x0C): 91 bytes em little-endian. Cabeçalho `<BBff` (versão 1, comando manual ativo, limite em rpm, limite em N·m) e três registos `<BBB6f` por ordem XYZ. Cada registo inclui indicadores (bit 0 de dados válidos e bit 1 de resposta recente), modo e código do moteus, velocidade (rpm), binário (N·m), posição (voltas), tensão (V), temperatura (°C) e corrente de eixo Q (A). A corrente fica em NaN quando o controlador não a reporta.

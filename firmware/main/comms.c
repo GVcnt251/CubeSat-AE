@@ -15,6 +15,8 @@
 
 #include "app.h"
 #include "cc_proto3.h"
+#include "manual_wheel.h"
+#include "wire_le.h"
 
 _Static_assert(CC3_TM_SIZE <= CC_MAX_PAYLOAD, "TM_STATE3 exceeds frame payload");
 
@@ -22,10 +24,17 @@ static const char *TAG = "comms";
 
 volatile uint8_t g_state_hz = 20;
 volatile uint8_t g_vision_hz = 20;
-volatile uint8_t g_img_every = 10;
+volatile uint8_t g_img_every = 1;
 
 static int s_sock = -1;
 static struct sockaddr_in s_client;
+#ifdef CUBE_TRACK_LIVE
+static struct sockaddr_in s_track_owner;
+#endif
+#ifdef CUBE_WHEEL_MANUAL
+static struct sockaddr_in s_manual_owner;
+static uint8_t s_manual_seq;
+#endif
 
 static volatile bool s_have_client = false;
 static volatile bool s_ip_ok = false;
@@ -151,6 +160,15 @@ void comms_init(void)
  * Envio de tramas TM
  * --------------------------------------------------- */
 
+static bool send_udp_locked(const uint8_t *out, size_t size)
+{
+    const int sent = sendto(s_sock, out, size, 0,
+                            (struct sockaddr *)&s_client, sizeof(s_client));
+    if (sent >= 0 && (size_t)sent == size) return true;
+    ESP_LOGW(TAG, "Falha no envio UDP");
+    return false;
+}
+
 static void send_frame(
     uint8_t type,
     const uint8_t *pl,
@@ -185,18 +203,7 @@ static void send_frame(
     );
 
     if (n > 0 && n <= sizeof(out)) {
-        int sent = sendto(
-            s_sock,
-            out,
-            n,
-            0,
-            (struct sockaddr *)&s_client,
-            sizeof(s_client)
-        );
-
-        if (sent < 0 || (size_t)sent != n) {
-            ESP_LOGW(TAG, "Falha no envio UDP");
-        }
+        send_udp_locked(out, n);
     }
 
     xSemaphoreGive(s_tx_mtx);
@@ -233,35 +240,24 @@ void comms_send_vision(
 
 void comms_send_image(const uint8_t *gray)
 {
-    if (!gray) {
-        return;
-    }
-
+    if (!gray || !s_tx_mtx) return;
+    enum { CHUNKS_PER_DATAGRAM = 6 };
+    uint8_t out[CHUNKS_PER_DATAGRAM * (CC_IMG_CHUNK + 5 + CC_FRAME_OVERHEAD)];
     uint8_t pl[CC_MAX_PAYLOAD];
-
-    s_img_id++;
-
-    for (int c = 0; c < CC_IMG_NCHUNKS; c++) {
-
-        size_t n = cc_pack_tm_img_chunk(
-            pl,
-            gray,
-            s_img_id,
-            (uint8_t)c
-        );
-
-        if (n <= sizeof(pl)) {
-            send_frame(
-                TM_IMG,
-                pl,
-                (uint8_t)n
-            );
-        }
-
-        if ((c & 3) == 3) {
-            vTaskDelay(pdMS_TO_TICKS(2));
+    unsigned chunk = 0;
+    ++s_img_id;
+    xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
+    if (s_have_client && s_sock >= 0 && s_ip_ok) {
+        while (chunk < CC_IMG_NCHUNKS) {
+            size_t used = 0;
+            for (unsigned i = 0; i < CHUNKS_PER_DATAGRAM && chunk < CC_IMG_NCHUNKS; ++i) {
+                const size_t n = cc_pack_tm_img_chunk(pl, gray, s_img_id, (uint8_t)chunk++);
+                used += cc_frame_pack(out + used, TM_IMG, ++s_seq, pl, (uint8_t)n);
+            }
+            if (!send_udp_locked(out, used)) break;
         }
     }
+    xSemaphoreGive(s_tx_mtx);
 }
 
 /* ---------------------------------------------------
@@ -274,9 +270,13 @@ static void handle_tc(
     uint8_t type,
     uint8_t seq,
     const uint8_t *p,
-    uint8_t len)
+    uint8_t len,
+    const struct sockaddr_in *from)
 {
     uint8_t status = ACK_OK;
+#ifndef CUBE_TRACK_LIVE
+    (void)from;
+#endif
 
     if (type == TC_PING) {
 
@@ -295,6 +295,112 @@ static void handle_tc(
             g_img_every = p[2];
         }
 
+#ifdef CUBE_WHEEL_MANUAL
+    } else if (type == TC_WHEEL_MANUAL) {
+        const uint64_t now = (uint64_t)esp_timer_get_time();
+        if (len == 2) {
+            CORE_LOCK();
+            const bool armed = manual_wheel_arm(p[0], p[1], now);
+            CORE_UNLOCK();
+            if (armed) {
+                s_manual_owner = *from;
+                s_manual_seq = seq;
+            } else {
+                status = ACK_BAD_ARG;
+            }
+        } else if (len == 6) {
+            const uint8_t distance = (uint8_t)(seq - s_manual_seq);
+            if (from->sin_addr.s_addr != s_manual_owner.sin_addr.s_addr ||
+                from->sin_port != s_manual_owner.sin_port || !distance || distance >= 128) {
+                status = ACK_BAD_ARG;
+            } else {
+                CORE_LOCK();
+                const bool applied = manual_wheel_update(p[0], p[1], cc_read_le_float(p + 2), now);
+                CORE_UNLOCK();
+                if (applied) s_manual_seq = seq;
+                else status = ACK_BAD_ARG;
+            }
+        } else {
+            status = ACK_BAD_LEN;
+        }
+#endif
+
+#ifdef CONFIG_CUBE_REAL_WHEEL_READ_ONLY
+    /* TRACK can run for evaluation. The read-only wheel driver sends only queries. */
+#ifdef CUBE_TRACK_LIVE
+    } else if (type == TC_SET_MODE && len == 1 && p[0] == CC_MODE_TRACK) {
+        CORE_LOCK();
+        const bool started = track_live_request();
+        CORE_UNLOCK();
+        if (started) s_track_owner = *from;
+        else status = ACK_BAD_ARG;
+#ifdef CUBE_GIMBAL_TEST
+    } else if (type == TC_GIMBAL_TEST) {
+        if (len == 0) {
+            char result[GIMBAL_TEST_RESULT_SIZE];
+            CORE_LOCK();
+            size_t length = strlcpy(result, track_live_gimbal_result(), sizeof result);
+            CORE_UNLOCK();
+            send_frame(TM_GIMBAL_TEST_RESULT, (const uint8_t *)result, (uint8_t)length);
+        } else if ((len != 2 && len != 3) ||
+                   (len == 3 && p[0] != GIMBAL_ROTATION_XYZ &&
+                    (p[0] != GIMBAL_ATTITUDE_X || (p[2] != '+' && p[2] != '-'))) ||
+                   !((p[0] == GIMBAL_ROTATION_XYZ && (p[1] == 'A' || p[1] == 'X')) ||
+                     (p[0] == GIMBAL_ATTITUDE_X && p[1] == 'X') ||
+                     (p[0] == GIMBAL_SPIN_2000_XYZ && p[1] == 'A') ||
+                     ((p[0] == GIMBAL_SPIN_1500 || p[0] == GIMBAL_STEP_5000 ||
+                       p[0] == GIMBAL_STEP_5000_NO_ANGLE) && p[1] == 'X') ||
+                     ((p[0] == GIMBAL_TORQUE_RAMP || p[0] == GIMBAL_SPIN_700 || p[0] == GIMBAL_SPIN_5000) &&
+                      (p[1] == 'X' || p[1] == 'Z')) ||
+                     ((p[0] == GIMBAL_BREAKAWAY || p[0] == GIMBAL_CONTINUOUS_SPIN ||
+                       p[0] == GIMBAL_EXTERNAL_CUTOFF_SPIN) && p[1] == 'Z'))) {
+            status = ACK_BAD_ARG;
+        } else {
+            CORE_LOCK();
+            const bool started = track_live_gimbal_test(p[1] == 'X' ? 0u : 2u,
+                                                       (gimbal_test_profile_t)p[0], len == 3 ? p[2] : 0);
+            CORE_UNLOCK();
+            if (started) s_track_owner = *from;
+            else status = ACK_BAD_ARG;
+        }
+#endif
+    } else if (type == TC_TRACK_STOP_REASON) {
+        if (len != 0) {
+            status = ACK_BAD_LEN;
+        } else {
+            CORE_LOCK();
+            const char *reason = track_live_stop_reason();
+            CORE_UNLOCK();
+            send_frame(TM_TRACK_STOP_REASON, (const uint8_t *)reason, (uint8_t)strlen(reason));
+        }
+    } else if (type == TC_TRACK_KEEPALIVE) {
+        if (len != 0) status = ACK_BAD_LEN;
+        else if (from->sin_addr.s_addr != s_track_owner.sin_addr.s_addr ||
+                 from->sin_port != s_track_owner.sin_port) status = ACK_BAD_ARG;
+        else {
+            CORE_LOCK();
+            status = track_live_keepalive() ? ACK_OK : ACK_BAD_ARG;
+            CORE_UNLOCK();
+        }
+#elif defined(CUBE_TRACK_DIRECT)
+    } else if (type == TC_SET_MODE && len == 1 && p[0] == CC_MODE_TRACK) {
+        CORE_LOCK();
+        status = track_direct_request() ? ACK_OK : ACK_BAD_ARG;
+        CORE_UNLOCK();
+#elif defined(CUBE_TRACK_PROBE)
+    } else if (type == TC_TRACK_PROBE) {
+        if (len != 2 || p[0] != 'P' || p[1] != 'Z') {
+            status = ACK_BAD_ARG;
+        } else {
+            CORE_LOCK();
+            status = track_probe_arm() ? ACK_OK : ACK_BAD_ARG;
+            CORE_UNLOCK();
+        }
+#endif
+    } else if (type == TC_SET_MODE && len == 1 &&
+               p[0] != CC_MODE_IDLE && p[0] != CC_MODE_TRACK) {
+        status = ACK_BAD_ARG;
+#endif
     } else {
 
         CORE_LOCK();
@@ -442,7 +548,8 @@ void comms_task(void *arg)
                         parser.type,
                         parser.seq,
                         parser.payload,
-                        parser.len
+                        parser.len,
+                        &from
                     );
                 }
             }
@@ -458,11 +565,19 @@ void comms_task(void *arg)
 
                 cc_tlm_t t;
                 cc3_tlm_t t3;
+#ifdef CUBE_WHEEL_MANUAL
+                static uint64_t next_wheel_diagnostics;
+                uint8_t wheel_diagnostics[TM_WHEEL_DIAGNOSTICS_SIZE];
+                const bool send_wheel_diagnostics = now >= next_wheel_diagnostics;
+#endif
 
                 /* Um unico snapshot para os dois formatos de telemetria. */
                 CORE_LOCK();
                 cc3_get_legacy_tlm(&g_core, &t);
                 cc3_get_tlm(&g_core, &t3);
+#ifdef CUBE_WHEEL_MANUAL
+                if (send_wheel_diagnostics) manual_wheel_pack_status(wheel_diagnostics, now);
+#endif
                 CORE_UNLOCK();
 
                 uint8_t pl[CC3_TM_SIZE];
@@ -483,6 +598,12 @@ void comms_task(void *arg)
                 if (payload_len == CC3_TM_SIZE) {
                     send_frame(TM_STATE3, pl, (uint8_t)payload_len);
                 }
+#ifdef CUBE_WHEEL_MANUAL
+                if (send_wheel_diagnostics) {
+                    send_frame(TM_WHEEL_DIAGNOSTICS, wheel_diagnostics, sizeof wheel_diagnostics);
+                    next_wheel_diagnostics = now + 100000;
+                }
+#endif
 
                 next_state =
                     now + 1000000ULL / g_state_hz;

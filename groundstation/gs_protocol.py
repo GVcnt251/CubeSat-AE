@@ -11,6 +11,7 @@ SYNC = b"\xA5\x5A"
 MAX_PAYLOAD = 240
 
 TM_STATE, TM_VISION, TM_IMG, TM_ACK = 0x01, 0x02, 0x03, 0x7F
+TC_WHEEL_MANUAL, TM_WHEEL_DIAGNOSTICS = 0x8C, 0x0C
 TC_PING, TC_SET_MODE, TC_SET_WHEEL, TC_SET_RATE = 0x80, 0x81, 0x82, 0x83
 TC_SET_HEADING, TC_SET_AIM, TC_SET_GAIN, TC_STREAM_CFG, TC_RECAL = 0x84, 0x85, 0x86, 0x87, 0x88
 # só no simulador (não existem no firmware)
@@ -32,6 +33,8 @@ GAINS = {  # id: (nome, unidade, valor por omissão)
 
 STATE_FMT = "<IBBH11f"
 VISION_FMT = "<IBBBB5fII"
+WHEEL_DIAGNOSTICS_HEADER = struct.Struct("<BBff")
+WHEEL_DIAGNOSTICS_ROW = struct.Struct("<BBB6f")
 
 
 def crc16(data: bytes) -> int:
@@ -106,6 +109,48 @@ def decode_state(p: bytes) -> State:
 def decode_vision(p: bytes) -> Vision:
     v = struct.unpack(VISION_FMT, p)
     return Vision(v[0], v[1], v[2], v[3], v[5], v[6], v[7], v[8], v[9], v[10], v[11])
+
+
+@dataclass(frozen=True)
+class WheelReading:
+    flags: int
+    mode: int
+    fault: int
+    rpm: float
+    torque: float
+    position: float
+    volts: float
+    temp: float
+    iq: float
+
+
+@dataclass(frozen=True)
+class WheelDiagnostics:
+    active: bool
+    max_rpm: float
+    max_torque: float
+    wheels: tuple[WheelReading, ...]
+
+
+def decode_wheel_diagnostics(payload: bytes) -> WheelDiagnostics:
+    header = WHEEL_DIAGNOSTICS_HEADER
+    row = WHEEL_DIAGNOSTICS_ROW
+    if len(payload) != header.size + 3 * row.size:
+        raise ValueError("Invalid wheel diagnostics size")
+    version, active, max_rpm, max_torque = header.unpack_from(payload)
+    if version != 1 or active not in (0, 1) or not (0 < max_rpm < float("inf") and
+                                                   0 < max_torque < float("inf")):
+        raise ValueError("Invalid wheel diagnostics header")
+    wheels = tuple(WheelReading(*row.unpack_from(payload, header.size + i * row.size)) for i in range(3))
+    return WheelDiagnostics(bool(active), max_rpm, max_torque, wheels)
+
+
+def tc_manual_wheel_arm(seq, axis, mode):
+    return pack_frame(TC_WHEEL_MANUAL, seq, struct.pack("<BB", axis, mode))
+
+
+def tc_manual_wheel_update(seq, axis, mode, value):
+    return pack_frame(TC_WHEEL_MANUAL, seq, struct.pack("<BBf", axis, mode, value))
 
 
 @dataclass
@@ -224,6 +269,8 @@ class ImageAssembler:
 
 # ---- telecomandos
 def tc_ping(seq): return pack_frame(TC_PING, seq)
+TC_TRACK_KEEPALIVE = 0x8A
+def tc_track_keepalive(seq): return pack_frame(TC_TRACK_KEEPALIVE, seq)
 def tc_mode(seq, m): return pack_frame(TC_SET_MODE, seq, bytes([m]))
 def tc_wheel(seq, rpm): return pack_frame(TC_SET_WHEEL, seq, struct.pack("<f", rpm))
 def tc_rate(seq, dps): return pack_frame(TC_SET_RATE, seq, struct.pack("<f", dps))

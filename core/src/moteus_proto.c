@@ -22,6 +22,7 @@ static uint8_t *query(uint8_t *p)
     *p++ = 0x11; *p++ = 0x00;        /* int8 x1  @0x000: modo */
     *p++ = 0x1f; *p++ = 0x01;        /* float x3 @0x001: posição, velocidade, binário */
     *p++ = 0x13; *p++ = 0x0d;        /* int8 x3  @0x00d: tensão, temperatura, falha */
+    *p++ = 0x1d; *p++ = 0x04;        /* float x1 @0x004: corrente de eixo Q */
     return p;
 }
 
@@ -47,6 +48,11 @@ size_t moteus_pack_velocity(uint8_t *buf, float vel, float max_torque, float acc
     *p++ = 0x0d; *p++ = 0x29; p = pf(p, accel);          /* 0x029 limite de aceleração */
     if (q) p = query(p);
     return finish(buf, p);
+}
+
+size_t moteus_pack_query(uint8_t *buf)
+{
+    return buf ? finish(buf, query(buf)) : 0;
 }
 
 size_t moteus_pack_stop(uint8_t *buf, int q)
@@ -97,7 +103,7 @@ int moteus_parse_reply(const uint8_t *b, size_t n, moteus_status_t *st)
     if (!st) return -1;
     memset(st, 0, sizeof(*st));
     if (!b || n == 0 || n > 64) return -1;
-    moteus_status_t result = {0};
+    moteus_status_t result = {.iq_a = NAN};
     unsigned motion = 0, aux = 0;
     size_t i = 0;
     while (i < n) {
@@ -127,6 +133,9 @@ int moteus_parse_reply(const uint8_t *b, size_t n, moteus_status_t *st)
             case 0x003:
                 if (!isfinite(v)) return -1;
                 result.torque_nm = v; motion |= 4; break;
+            case 0x004:
+                if (is_float && isfinite(v)) result.iq_a = v;
+                break;
             case 0x00d:
                 if (!isfinite(v)) return -1;
                 result.voltage_v = v; aux |= 1; break;
