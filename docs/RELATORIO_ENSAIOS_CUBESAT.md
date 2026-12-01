@@ -22,9 +22,9 @@ Validar a cadeia câmara → TRACK → rodas de reação no gimbal. No primeiro 
 | Degrau de 5000 rpm na procura, com teto de 0,50 N·m | O primeiro arranque foi brusco. Uma amostra imediatamente após a transição para IDLE registou cerca de 95°/s em Y e a roda Z perto de 826 rpm. O ponto ficou fora da imagem. |
 | Teto de procura reduzido para 0,020 N·m | A estrutura mudou cerca de 1,5° em rumo e voltou a IDLE sem detetar o ponto. |
 | Degraus relativos de 45 rpm em Y e Z, com teto de 0,020 N·m | Cerca de 42 s em `SEARCH`. Y chegou a cerca de 2700 rpm e Z a 4300 rpm em módulo. O rumo variou cerca de 2,4°. O firmware registou `link` como motivo da paragem e a telemetria confirmou depois IDLE com as três rodas paradas. |
-| Impulsos de binário independentes em X, Y e Z | Implementados para ensaio. A aquisição física do ponto e a resposta dos três eixos com estes impulsos ainda estão por validar. |
+| Impulsos de binário independentes em X, Y e Z | O ESP32 aceitou TRACK sem alvo. No primeiro impulso, os picos amostrados de binário foram 0,003, 0,022 e 0,026 N·m em X, Y e Z. A velocidade angular medida em Y chegou a 10,14°/s, acima do limite de 8,59°/s. O firmware registou `body_rate` e passou a IDLE antes do segundo impulso. O ponto continuou fora da imagem e foi confirmada a paragem das três rodas. |
 
-O último ensaio mostrou que as rodas conseguem acelerar e que o firmware consegue permanecer em procura sem uma deteção. O gimbal avançou pouco em relação ao necessário para procurar a sala, mesmo com as rodas a alta rotação. A sequência de impulsos em binário responde a esse resultado e à observação de que a estrutura se deslocava durante a injeção manual de binário.
+Os degraus de velocidade mostraram que as rodas conseguem acelerar e que o firmware consegue permanecer em procura sem uma deteção. O gimbal avançou pouco em relação ao necessário para procurar a sala, mesmo com as rodas a alta rotação. O primeiro impulso direto em binário deslocou a estrutura, mas a proteção atuou antes de se poder validar uma sequência de impulsos ou a aquisição do ponto.
 
 ## Repetição
 
