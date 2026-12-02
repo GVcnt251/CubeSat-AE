@@ -14,6 +14,7 @@
 #include "sdkconfig.h"
 
 #include "app.h"
+#include "bench_trace.h"
 #include "cc_proto3.h"
 #include "manual_wheel.h"
 #include "wire_le.h"
@@ -160,19 +161,19 @@ void comms_init(void)
  * Envio de tramas TM
  * --------------------------------------------------- */
 
-static bool send_udp_locked(const uint8_t *out, size_t size)
+static bool send_udp_locked(const uint8_t *out, size_t size, const struct sockaddr_in *to)
 {
-    const int sent = sendto(s_sock, out, size, 0,
-                            (struct sockaddr *)&s_client, sizeof(s_client));
+    const int sent = sendto(s_sock, out, size, 0, (const struct sockaddr *)to, sizeof(*to));
     if (sent >= 0 && (size_t)sent == size) return true;
     ESP_LOGW(TAG, "Falha no envio UDP");
     return false;
 }
 
-static void send_frame(
+static void send_frame_to(
     uint8_t type,
     const uint8_t *pl,
-    uint8_t len)
+    uint8_t len,
+    const struct sockaddr_in *to)
 {
     if (len > CC_MAX_PAYLOAD) {
         ESP_LOGE(TAG, "Payload TM demasiado grande");
@@ -189,7 +190,7 @@ static void send_frame(
 
     xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
 
-    if (!s_have_client || s_sock < 0 || !s_ip_ok) {
+    if ((!to && !s_have_client) || s_sock < 0 || !s_ip_ok) {
         xSemaphoreGive(s_tx_mtx);
         return;
     }
@@ -203,10 +204,15 @@ static void send_frame(
     );
 
     if (n > 0 && n <= sizeof(out)) {
-        send_udp_locked(out, n);
+        send_udp_locked(out, n, to ? to : &s_client);
     }
 
     xSemaphoreGive(s_tx_mtx);
+}
+
+static void send_frame(uint8_t type, const uint8_t *pl, uint8_t len)
+{
+    send_frame_to(type, pl, len, NULL);
 }
 
 /* ---------------------------------------------------
@@ -254,7 +260,7 @@ void comms_send_image(const uint8_t *gray)
                 const size_t n = cc_pack_tm_img_chunk(pl, gray, s_img_id, (uint8_t)chunk++);
                 used += cc_frame_pack(out + used, TM_IMG, ++s_seq, pl, (uint8_t)n);
             }
-            if (!send_udp_locked(out, used)) break;
+            if (!send_udp_locked(out, used, &s_client)) break;
         }
     }
     xSemaphoreGive(s_tx_mtx);
@@ -274,6 +280,7 @@ static void handle_tc(
     const struct sockaddr_in *from)
 {
     uint8_t status = ACK_OK;
+    const struct sockaddr_in *reply_to = NULL;
 #ifndef CUBE_TRACK_LIVE
     (void)from;
 #endif
@@ -284,6 +291,26 @@ static void handle_tc(
             status = ACK_BAD_LEN;
         }
 
+#ifdef CUBE_BENCH_TRACE
+    } else if (type == TC_BENCH_TRACE) {
+        reply_to = from;
+        if (len == 0) {
+            uint8_t info[BENCH_TRACE_INFO_SIZE];
+            CORE_LOCK();
+            bench_trace_pack_info(info);
+            CORE_UNLOCK();
+            send_frame_to(TM_BENCH_TRACE_INFO, info, sizeof info, reply_to);
+        } else if (len == BENCH_TRACE_REQUEST_SIZE) {
+            uint8_t sample[BENCH_TRACE_SAMPLE_SIZE];
+            CORE_LOCK();
+            const bool available = bench_trace_pack_sample(sample, p);
+            CORE_UNLOCK();
+            if (available) send_frame_to(TM_BENCH_TRACE_SAMPLE, sample, sizeof sample, reply_to);
+            else status = ACK_BAD_ARG;
+        } else {
+            status = ACK_BAD_LEN;
+        }
+#endif
     } else if (type == TC_STREAM_CFG) {
 
         if (len != 3) {
@@ -418,11 +445,7 @@ static void handle_tc(
     );
 
     if (n <= sizeof(ack)) {
-        send_frame(
-            TM_ACK,
-            ack,
-            (uint8_t)n
-        );
+        send_frame_to(TM_ACK, ack, (uint8_t)n, reply_to);
     }
 }
 
@@ -534,15 +557,15 @@ void comms_task(void *arg)
                     parser.type >= TC_PING
                 ) {
 
-                    xSemaphoreTake(
-                        s_tx_mtx,
-                        portMAX_DELAY
-                    );
-
-                    s_client = from;
-                    s_have_client = true;
-
-                    xSemaphoreGive(s_tx_mtx);
+#ifdef CUBE_BENCH_TRACE
+                    if (parser.type != TC_BENCH_TRACE)
+#endif
+                    {
+                        xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
+                        s_client = from;
+                        s_have_client = true;
+                        xSemaphoreGive(s_tx_mtx);
+                    }
 
                     handle_tc(
                         parser.type,

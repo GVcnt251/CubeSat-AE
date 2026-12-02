@@ -191,8 +191,16 @@ Esta extensão só existe no servidor de PC; não altera TM_STATE/TM_VISION nem 
 
 ## 13. Rodas manuais por Wi-Fi
 
-O separador **Rodas** da estação usa o protocolo UDP existente. O firmware anuncia a funcionalidade quando compilado com `-D CUBE_WHEEL_MANUAL=ON` e `-D CUBE_TRACK_LIVE=ON`. Os limites deste modo no firmware são ±120 rpm e ±0,10 N·m.
+O separador **Rodas** da estação usa o protocolo UDP existente. O firmware anuncia a funcionalidade quando compilado com `-D CUBE_WHEEL_MANUAL=ON` e `-D CUBE_TRACK_LIVE=ON`. A estação lê os limites de velocidade e binário em `TM_WHEEL_DIAGNOSTICS`.
 
 - `TC_WHEEL_MANUAL` (0x8C): arma uma roda parada a partir de IDLE com `<BB` (eixo 0–2, modo 0 para velocidade ou 1 para binário). Armar deixa a referência a zero.
 - Atualizações do mesmo comando usam `<BBf` (eixo, modo, valor com sinal em rpm ou N·m). O firmware exige a mesma origem UDP, sequência crescente e uma sessão ainda ativa. A estação atualiza a cada 120 ms enquanto o botão está premido. `TC_SET_MODE=IDLE` pede a paragem. A sessão expira ao fim de 450 ms sem atualização e cada comando no moteus tem watchdog de 120 ms.
 - `TM_WHEEL_DIAGNOSTICS` (0x0C): 91 bytes em little-endian. Cabeçalho `<BBff` (versão 1, comando manual ativo, limite em rpm, limite em N·m) e três registos `<BBB6f` por ordem XYZ. Cada registo inclui indicadores (bit 0 de dados válidos e bit 1 de resposta recente), modo e código do moteus, velocidade (rpm), binário (N·m), posição (voltas), tensão (V), temperatura (°C) e corrente de eixo Q (A). A corrente fica em NaN quando o controlador não a reporta.
+
+## 14. Captura de bancada
+
+Disponível com `-DCUBE_BENCH_TRACE=ON` e `-DCUBE_TRACK_LIVE=ON`. Um pedido de leitura recebe as respostas no seu próprio endereço UDP. Pode ler-se o resumo durante o ensaio e descarregar as amostras assim que a captura esteja concluída.
+
+- `TC_BENCH_TRACE` (0x8E): payload vazio pede o resumo. Um payload `<IBB` pede a amostra (ID da captura, série, índice cronológico). A série 0 corresponde aos ciclos do controlador e a série 1 à vista geral. Cada série guarda até 128 amostras. O pedido de amostra recebe `ACK_BAD_ARG` se a captura mudou, se ainda decorre ou se a série ou índice são inválidos.
+- `TM_BENCH_TRACE_INFO` (0x0E): `<4B6I24s` (52 B). Versão 1, estado (0 vazio, 1 em curso, 2 a capturar após a paragem, 3 concluído), tipo (1 TRACK, 2 manual), eixo XYZ (255 para TRACK), ID, instante da paragem em µs desde o início, número de amostras em cada série (0, 1), número de renovações de TRACK aceites, maior intervalo entre renovações em µs e motivo de paragem ASCII preenchido com zeros.
+- `TM_BENCH_TRACE_SAMPLE` (0x0F): `<IBB4I5B22f3I` (127 B). Começa com o pedido de amostra. Seguem-se o tempo relativo ao início, a contagem de renovações aceites até à amostra, o tempo da última renovação e o último intervalo, todos os tempos em µs. Os cinco bytes seguintes são modo, submodo TRACK, estado da IMU, máscara de feedback CAN válido e máscara de comandos habilitados. Os floats são o quaternion WXYZ e seis grupos XYZ: velocidade angular (rad/s), velocidade da roda (rpm), binário medido (N·m), referência de velocidade (rpm), binário explícito pedido à entrada do driver e teto de binário (N·m). Em modo de velocidade, o binário explícito fica em NaN. Os últimos três inteiros são as idades das respostas CAN XYZ em µs. `0xffffffff` assinala tempo ausente.

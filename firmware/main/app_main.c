@@ -21,6 +21,7 @@
 #include "comms.h"
 #include "imu.h"
 #include "manual_wheel.h"
+#include "bench_trace.h"
 #include "wheel.h"
 #include "esp_err.h"
 
@@ -240,7 +241,13 @@ static void track_live_scan(uint64_t now, cc3_out_t *out)
         g_core.tlm.axis[axis].wheel_cmd_rps = wheel->wheel_cmd_rps;
     }
     const float coast[WHEEL_AXIS_COUNT] = {0};
-    wheel_track_search_torque(now < s_track_scan.pulse_end_us ? s_track_scan.torque : coast);
+    const float *torque = now < s_track_scan.pulse_end_us ? s_track_scan.torque : coast;
+    wheel_track_search_torque(torque);
+#ifdef CUBE_BENCH_TRACE
+    for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) {
+        bench_trace_torque(axis, torque[axis]);
+    }
+#endif
 }
 
 static void track_live_reset_encoder(void)
@@ -384,6 +391,9 @@ bool track_live_request(void)
         fmaxf(-TRACK_SCAN_PITCH_LIMIT_RAD, attitude[WHEEL_AXIS_Y]));
     s_track_scan.pitch_direction = s_track_scan.pitch_goal >= TRACK_SCAN_PITCH_LIMIT_RAD ? -1.0f : 1.0f;
     track_live_reset_encoder();
+#ifdef CUBE_BENCH_TRACE
+    bench_trace_start(now, BENCH_TRACE_TRACK, 0xff);
+#endif
     return true;
 }
 
@@ -396,6 +406,9 @@ bool track_live_keepalive(void)
 #endif
     if (g_core.mode != mode || now >= s_live_lease_until) return false;
     s_live_lease_until = now + 450000;
+#ifdef CUBE_BENCH_TRACE
+    bench_trace_keepalive(now);
+#endif
     return true;
 }
 
@@ -761,6 +774,9 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
         }
         s_live_lease_until = 0;
         s_live_stop_reason = reason;
+#ifdef CUBE_BENCH_TRACE
+        bench_trace_stop(now, reason);
+#endif
         s_live_stop_until = now + 350000;
         s_live_stop_axes = axis_mask;
 #ifdef CUBE_GIMBAL_TEST
@@ -1020,14 +1036,21 @@ static void control_task(void *arg)
         const bool probe_command = track_probe_step(
             (uint64_t)esp_timer_get_time(), imu_status, w, &out);
 #elif defined(CUBE_TRACK_LIVE)
+        const uint64_t live_now = (uint64_t)esp_timer_get_time();
+#ifdef CUBE_BENCH_TRACE
+        bench_trace_begin_cycle();
+#endif
 #ifdef CUBE_WHEEL_MANUAL
         manual_wheel_snapshot(w);
         const bool live_command = manual_wheel_busy()
-            ? manual_wheel_step((uint64_t)esp_timer_get_time(), imu_status, w, &out)
-            : track_live_step((uint64_t)esp_timer_get_time(), imu_status, w, &out);
+            ? manual_wheel_step(live_now, imu_status, w, &out)
+            : track_live_step(live_now, imu_status, w, &out);
 #else
-        const bool live_command = track_live_step(
-            (uint64_t)esp_timer_get_time(), imu_status, w, &out);
+        const bool live_command = track_live_step(live_now, imu_status, w, &out);
+#endif
+#ifdef CUBE_BENCH_TRACE
+        const bool apply = live_command && (imu_status == CC_IMU_OK || mode == CC_MODE_WHEEL);
+        bench_trace_record(live_now, &g_core, imu_status, w, apply ? out.axis : NULL);
 #endif
 #endif
 

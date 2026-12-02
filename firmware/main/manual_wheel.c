@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "app.h"
+#include "bench_trace.h"
 #include "wire_le.h"
 
 static const float rpm_to_rad_s = 0.104719755f;
@@ -39,6 +40,9 @@ bool manual_wheel_arm(unsigned axis, uint8_t mode, uint64_t now)
     command_value = 0.0f;
     started = false;
     lease_until = now + lease_us;
+#ifdef CUBE_BENCH_TRACE
+    bench_trace_start(now, BENCH_TRACE_MANUAL, axis);
+#endif
     return true;
 }
 
@@ -99,6 +103,16 @@ bool manual_wheel_step(uint64_t now, cc_imu_status_t imu_status,
             fabsf(wheel->vel_rps) < speed_limit &&
             (started || (wheel->moteus_mode == 0 && fabsf(wheel->vel_rps) <= 0.16f));
         if (now >= lease_until || g_core.mode != CC_MODE_WHEEL || !body_ok || !wheel_ok) {
+#ifdef CUBE_BENCH_TRACE
+            const char *reason = now >= lease_until ? "link" :
+                g_core.mode != CC_MODE_WHEEL ? "idle" :
+                imu_status != CC_IMU_OK ? "imu" :
+                !body_ok ? "body_rate" :
+                !wheel->valid ? "wheel_feedback" :
+                !isfinite(wheel->vel_rps) || fabsf(wheel->vel_rps) >= speed_limit ? "wheel_speed" :
+                "wheel_not_stopped";
+            bench_trace_stop(now, reason);
+#endif
             const cc_cmd_t idle = {.type = CC_CMD_MODE, .a = CC_MODE_IDLE};
             cc3_command_legacy(&g_core, &idle);
             lease_until = 0;
@@ -123,6 +137,9 @@ bool manual_wheel_step(uint64_t now, cc_imu_status_t imu_status,
             torque = fminf(positive_limit, fmaxf(-negative_limit, command_value));
         }
         wheel_manual_select(selected_axis, torque);
+#ifdef CUBE_BENCH_TRACE
+        bench_trace_torque(selected_axis, torque);
+#endif
         started = true;
         return true;
     }

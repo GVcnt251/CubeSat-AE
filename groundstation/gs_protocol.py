@@ -12,6 +12,7 @@ MAX_PAYLOAD = 240
 
 TM_STATE, TM_VISION, TM_IMG, TM_ACK = 0x01, 0x02, 0x03, 0x7F
 TC_WHEEL_MANUAL, TM_WHEEL_DIAGNOSTICS = 0x8C, 0x0C
+TC_BENCH_TRACE, TM_BENCH_TRACE_INFO, TM_BENCH_TRACE_SAMPLE = 0x8E, 0x0E, 0x0F
 TC_PING, TC_SET_MODE, TC_SET_WHEEL, TC_SET_RATE = 0x80, 0x81, 0x82, 0x83
 TC_SET_HEADING, TC_SET_AIM, TC_SET_GAIN, TC_STREAM_CFG, TC_RECAL = 0x84, 0x85, 0x86, 0x87, 0x88
 # só no simulador (não existem no firmware)
@@ -143,6 +144,40 @@ def decode_wheel_diagnostics(payload: bytes) -> WheelDiagnostics:
         raise ValueError("Invalid wheel diagnostics header")
     wheels = tuple(WheelReading(*row.unpack_from(payload, header.size + i * row.size)) for i in range(3))
     return WheelDiagnostics(bool(active), max_rpm, max_torque, wheels)
+
+
+BENCH_TRACE_INFO_FMT = struct.Struct("<4B6I24s")
+BENCH_TRACE_INDEX_FMT = struct.Struct("<IBB")
+BENCH_TRACE_SAMPLE_FMT = struct.Struct("<IBB4I5B22f3I")
+
+
+@dataclass(frozen=True)
+class BenchTraceInfo:
+    state: int
+    kind: int
+    axis: int
+    capture_id: int
+    stop_us: int
+    fast_count: int
+    slow_count: int
+    keepalive_count: int
+    max_keepalive_gap_us: int
+    reason: str
+
+
+def decode_bench_trace_info(payload):
+    version, *values, reason = BENCH_TRACE_INFO_FMT.unpack(payload)
+    if version != 1 or values[0] > 3 or max(values[5:7]) > 128:
+        raise ValueError("Invalid bench trace header")
+    return BenchTraceInfo(*values, reason.rstrip(b"\x00").decode("ascii"))
+
+
+def tc_bench_trace_info(seq):
+    return pack_frame(TC_BENCH_TRACE, seq)
+
+
+def tc_bench_trace_sample(seq, capture_id, stream, index):
+    return pack_frame(TC_BENCH_TRACE, seq, BENCH_TRACE_INDEX_FMT.pack(capture_id, stream, index))
 
 
 def tc_manual_wheel_arm(seq, axis, mode):

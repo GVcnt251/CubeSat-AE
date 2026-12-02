@@ -31,3 +31,26 @@ Os degraus de velocidade mostraram que as rodas conseguem acelerar e que o firmw
 Para ensaiar a procura com as três rodas, compilar o firmware para ESP32-S3 com o perfil de pinos do banco e as opções `CUBE_TRACK_LIVE=ON`, `CUBE_TRACK_LIVE_AXES=7`, `CUBE_TRACK_DARK_TARGET=ON` e `CUBE_GIMBAL_TEST=OFF`. Na Ground Station, usar a ligação do CubeSat com `--track-keepalive`. A imagem inicial deve mostrar uma cena sem o ponto e a telemetria deve indicar IDLE, IMU disponível e resposta CAN dos três eixos.
 
 Registar a atitude, a velocidade angular da estrutura, as RPM e o binário medidos por roda, as deteções aceites e o motivo de paragem. O ensaio termina com sucesso quando a estrutura varre a cena, encontra o ponto fixo e passa à correção. A velocidade máxima atingida pelas rodas é uma medida do ensaio.
+
+### Captura para o próximo ensaio
+
+Acrescentar `-DCUBE_BENCH_TRACE=ON` ao build de bancada. Para as rampas manuais, incluir também `-DCUBE_WHEEL_MANUAL=ON`. Usar o perfil real de CAN e IMU dos ensaios anteriores.
+
+Para confirmar os sinais, fechar a Ground Station, deixar o cubo em IDLE com a roda parada e testar uma roda de cada vez. A partir da raiz do repositório, substituir `IP_DO_CUBO` pelo IP da bancada. Os dois comandos exemplificam rampas curtas de sinais opostos para X. Escolher as referências de acordo com o ensaio e confirmar o repouso entre execuções.
+
+```powershell
+python groundstation/bench_trace.py --host IP_DO_CUBO ramp X cubo_x_pos.csv --rpm 60
+python groundstation/bench_trace.py --host IP_DO_CUBO ramp X cubo_x_neg.csv --rpm -60
+```
+
+O comando pede subida, 0,3 s no patamar, descida e IDLE. É possível ajustar a duração de cada rampa com `--ramp-seconds` (0,5 a 2 s). O firmware valida a autorização e o estado da roda em cada ciclo. Um erro de execução ou Ctrl+C termina o envio de referências e pede IDLE. Em caso de interrupção da ligação, a autorização no firmware expira. Guardar um CSV de cada ensaio antes de iniciar outro.
+
+Para a captura de TRACK, usar a Ground Station com `--track-keepalive` como antes. Depois de o firmware terminar o ensaio, exportar o que ficou no ESP32:
+
+```powershell
+python groundstation/bench_trace.py --host IP_DO_CUBO download cubo_track.csv
+```
+
+O CSV contém duas séries no mesmo relógio do ESP32. `overview` guarda até 128 amostras, uma a cada 40 ms ou mais, e cobre a rampa completa nas condições nominais. `stop` guarda até 128 ciclos do controlador (200 Hz nominais), terminando cerca de 400 ms após a decisão de paragem. `relative_to_stop_us` indica o tempo de cada amostra em relação a essa decisão. Os dados CAN têm a sua própria idade, em `feedback_age_*_us`. Para calcular aceleração da roda, usar apenas respostas válidas e distinguir respostas CAN novas das amostras repetidas. O binário explícito pedido está em `feedforward_*_nm`; em controlo de velocidade a referência está em `requested_*_rpm` e o teto em `torque_limit_*_nm`.
+
+Para diagnosticar `link`, comparar `stop_elapsed_us` com `last_keepalive_elapsed_us` e consultar o maior intervalo aceite durante o ensaio em `max_keepalive_gap_us`. O primeiro intervalo conta desde o início de TRACK. A memória conserva uma captura por vez e é volátil.
