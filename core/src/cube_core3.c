@@ -549,8 +549,9 @@ static void desired_attitude(cc3_t *c, uint64_t now, float desired[4]) {
   c->trk = CC_TRK_NONE;
   if (c->mode != CC_MODE_TRACK)
     return;
-  double age = c->target_valid ? (now - c->last_cam) * 1e-6
-                               : (now - c->track_entry) * 1e-6;
+  const uint64_t reference = c->target_valid ? c->last_cam : c->track_entry;
+  /* A camera update may arrive after this control sample was timestamped. */
+  double age = now >= reference ? (now - reference) * 1e-6 : 0.0;
   const cc_config_t *g = &c->cfg.axis[2];
   cc_trk_t state = c->target_valid && age < g->t_lock     ? CC_TRK_LOCKED
                    : c->target_valid && age < g->t_search ? CC_TRK_COAST

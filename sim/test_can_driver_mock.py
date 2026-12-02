@@ -36,8 +36,10 @@ static const char *esp_err_to_name(int e) { (void)e; return "error"; }
 #define PIN_SPI_MISO 8
 #define PIN_SPI_MOSI 9
 #define PIN_SPI_SCK 7
-#define PIN_CAN_CS 3
-#define PIN_CAN_INT 4
+#define PIN_CAN_CS_X 2
+#define PIN_CAN_CS_Y 3
+#define PIN_CAN_CS_Z 4
+enum { CAN_PORT_COUNT = 3 };
 #define GPIO_MODE_INPUT 1
 #define GPIO_PULLUP_ENABLE 1
 #define pdTRUE 1
@@ -48,19 +50,21 @@ typedef struct { uint32_t id; uint8_t len; uint8_t data[64]; } can_frame_t;
 typedef void * spi_device_handle_t;
 typedef struct {
  int miso_io_num,mosi_io_num,sclk_io_num,quadwp_io_num,quadhd_io_num,max_transfer_sz;
+ int data4_io_num,data5_io_num,data6_io_num,data7_io_num;
 } spi_bus_config_t;
 typedef struct {int clock_speed_hz, mode, spics_io_num, queue_size;} spi_device_interface_config_t;
 typedef struct {size_t length; const void *tx_buffer; void *rx_buffer;} spi_transaction_t;
 typedef struct {uint64_t pin_bit_mask; int mode,pull_up_en;} gpio_config_t;
 typedef void * SemaphoreHandle_t;
 static int mock_lock;
-static uint8_t mem[0x1000];
+static uint8_t registers[CAN_PORT_COUNT][0x1000];
+static unsigned mock_axis;
+#define mem (registers[mock_axis])
 static uint32_t last_tx_id;
 static uint8_t last_tx_len;
 static uint8_t last_tx_data[64];
 static unsigned tx_requests;
 static unsigned rx_pops;
-static bool rx_pending;
 static bool rx_corrupt_data;
 static uint32_t fail_read_addr;
 static int tests, failures;
@@ -74,13 +78,13 @@ static void mock_hw_reset(void) {
  put32(0x064,0); /* TX FIFO pointer offset 0 */
  put32(0x06C,0); /* RX initially empty */
  put32(0x070,128); /* RX FIFO offset */
- rx_pending=false;
 }
 static esp_err_t spi_bus_initialize(int host,const spi_bus_config_t *b,int dma) {(void)host;(void)b;(void)dma;return ESP_OK;}
-static esp_err_t spi_bus_add_device(int host,const spi_device_interface_config_t *dev,spi_device_handle_t *out) {(void)host;(void)dev;*out=(void*)1;return ESP_OK;}
+static esp_err_t spi_bus_add_device(int host,const spi_device_interface_config_t *dev,spi_device_handle_t *out) {(void)host;*out=(void*)(uintptr_t)(dev->spics_io_num-PIN_CAN_CS_X+1);return ESP_OK;}
+static esp_err_t spi_bus_free(int host) {(void)host;return ESP_OK;}
 static esp_err_t spi_bus_remove_device(spi_device_handle_t dev) {(void)dev;return ESP_OK;}
 static esp_err_t spi_device_polling_transmit(spi_device_handle_t dev,spi_transaction_t *t) {
- (void)dev;
+ mock_axis=(unsigned)(uintptr_t)dev-1;
  const uint8_t *tx=(const uint8_t*)t->tx_buffer;
  size_t n=t->length/8;
  if(n==2 && tx[0]==0 && tx[1]==0) {mock_hw_reset();return ESP_OK;}
@@ -101,20 +105,21 @@ static esp_err_t spi_device_polling_transmit(spi_device_handle_t dev,spi_transac
    memcpy(mem+a,tx+2,n-2);
    if(a==0x05d && n==3 && tx[2]==3) {
      tx_requests++;
-     last_tx_id=get32(0x400)&0x7ff;
+     const uint32_t object_id=get32(0x400);
+     const uint32_t sid=object_id&0x7ff;
+     last_tx_id=(mem[0x404]&0x10) ? (sid<<18)|((object_id>>11)&0x3ffff) : sid;
      uint8_t dlc=mem[0x404]&0x0f;
      const uint8_t lens[]={0,1,2,3,4,5,6,7,8,12,16,20,24,32,48,64};
      last_tx_len=lens[dlc];
      memcpy(last_tx_data,mem+0x408,last_tx_len);
    }
-   if(a==0x069 && n==3 && tx[2]==1) {rx_pops++;put32(0x06c,0);rx_pending=false;}
+   if(a==0x069 && n==3 && tx[2]==1) {rx_pops++;put32(0x06c,0);}
    if(a==0x000 && n==6) { /* software emulates OPMOD mirroring REQOP */
      uint32_t v=get32(0);v=(v&~(7u<<21))|(((v>>24)&7u)<<21);put32(0,v);
    }
  } else return ESP_FAIL;
  return ESP_OK;
 }
-static esp_err_t gpio_config(const gpio_config_t *g){(void)g;return ESP_OK;}
 static void vTaskDelay(int t){(void)t;}
 static SemaphoreHandle_t xSemaphoreCreateMutex(void){return &mock_lock;}
 static int xSemaphoreTake(SemaphoreHandle_t l,int ticks){(void)l;(void)ticks;return pdTRUE;}
@@ -123,7 +128,8 @@ static void vSemaphoreDelete(SemaphoreHandle_t l){(void)l;}
 '''
 
 TESTS = r'''
-static void supply_rx(uint32_t id,const uint8_t *data,uint8_t n) {
+static void supply_rx(unsigned axis,uint32_t id,const uint8_t *data,uint8_t n) {
+  mock_axis=axis;
   memset(mem+0x480,0,72);
   put32(0x480,id);
   int dlc=0;
@@ -132,38 +138,38 @@ static void supply_rx(uint32_t id,const uint8_t *data,uint8_t n) {
   mem[0x484]=(uint8_t)(0xc0 | dlc);
   memcpy(mem+0x488,data,n);
   put32(0x06c,1);
-  rx_pending=true;
 }
 int main(void) {
-  ASSERT(can_port_send(NULL)==ESP_ERR_INVALID_ARG,"TX: rejeita ponteiro NULL");
-  can_frame_t bad={.id=0x800,.len=1};
-  ASSERT(can_port_send(&bad)==ESP_ERR_INVALID_ARG,"TX: rejeita ID fora dos 11 bits");
+  ASSERT(can_port_send(0,NULL)==ESP_ERR_INVALID_ARG,"TX: rejeita ponteiro NULL");
+  can_frame_t bad={.id=0x20000000,.len=1};
+  ASSERT(can_port_send(0,&bad)==ESP_ERR_INVALID_ARG,"TX: rejeita ID fora dos 29 bits");
   bad.id=1;bad.len=65;
-  ASSERT(can_port_send(&bad)==ESP_ERR_INVALID_ARG,"TX: rejeita 65 bytes");
+  ASSERT(can_port_send(0,&bad)==ESP_ERR_INVALID_ARG,"TX: rejeita 65 bytes");
   ASSERT(can_port_init()==ESP_OK,"INIT: controlador simulado inicializa");
   for(int j=0;j<3;j++) {
-    can_frame_t f={.id=(uint32_t)(0x21+j),.len=48};
+    can_frame_t f={.id=0x8001,.len=48};
     for(int i=0;i<48;i++) f.data[i]=(uint8_t)(i+j);
-    int prev=tx_requests;
-    esp_err_t e=can_port_send(&f);
+    unsigned prev=tx_requests;
+    esp_err_t e=can_port_send(j,&f);
     char s[110];
-    snprintf(s,sizeof s,"TX: chamada envia ID distinto %d",j+1);
-    ASSERT(e==ESP_OK && tx_requests==prev+1 && last_tx_id==f.id &&
+    snprintf(s,sizeof s,"TX: mesmo ID estendido no barramento %d",j+1);
+    ASSERT(e==ESP_OK && mock_axis==(unsigned)j && tx_requests==prev+1 && last_tx_id==f.id &&
            last_tx_len==48 && memcmp(last_tx_data,f.data,48)==0,s);
   }
   can_frame_t result={0};
-  ASSERT(!can_port_recv(&result),"RX: sem mensagem devolve false");
+  ASSERT(!can_port_recv(0,&result),"RX: sem mensagem devolve false");
   for(int j=0;j<3;j++) {
     uint8_t pl[12];for(int k=0;k<12;k++)pl[k]=(uint8_t)(j+10+k);
-    supply_rx((uint32_t)(0x21+j),pl,12);
+    supply_rx(j,0x100,pl,12);
+    ASSERT(!can_port_recv((j+1)%CAN_PORT_COUNT,&result),"RX: resposta isolada no barramento certo");
     char s[110];snprintf(s,sizeof s,"RX: devolve ID/comprimento/dados roda %d",j+1);
-    ASSERT(can_port_recv(&result) && result.id==(uint32_t)(0x21+j) && result.len==12 &&
+    ASSERT(can_port_recv(j,&result) && result.id==0x100 && result.len==12 &&
       memcmp(result.data,pl,12)==0,s);
-    ASSERT(!can_port_recv(&result),"RX: consumiu trama e nao a repete");
+    ASSERT(!can_port_recv(j,&result),"RX: consumiu trama e nao a repete");
   }
-  uint8_t data[12]={1,2,3};supply_rx(0x33,data,12);
+  uint8_t data[12]={1,2,3};supply_rx(0,0x33,data,12);
   fail_read_addr=0x488;
-  ASSERT(!can_port_recv(&result),"RX: falha na leitura de payload nao devolve true");
+  ASSERT(!can_port_recv(0,&result),"RX: falha na leitura de payload nao devolve true");
   fail_read_addr=0;
   printf("\n%d verificacoes; %d falhas\n",tests,failures);
   return failures?1:0;
@@ -190,7 +196,7 @@ def main():
         exe = d/('test.exe' if sys.platform=='win32' else 'test')
         cfile.write_text(STUBS + '\n' + src + '\n' + TESTS,encoding='utf-8')
         print('A compilar as funcoes C reais com SPI simulado...')
-        cmd=[gcc,'-std=c11','-O0','-Wall','-Wextra','-o',str(exe),str(cfile)]
+        cmd=[gcc,'-std=c11','-O0','-Wall','-Wextra','-I',str(ROOT/'core'/'include'),'-o',str(exe),str(cfile)]
         cp=subprocess.run(cmd,text=True,capture_output=True)
         if cp.returncode:
             print(cp.stdout,cp.stderr)

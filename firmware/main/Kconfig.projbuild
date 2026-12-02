@@ -26,6 +26,11 @@ menu "Cubo"
           Simulate wheel responses in software.
           Disable this option to communicate with real motors over CAN-FD.
 
+    config CUBE_REAL_WHEEL_READ_ONLY
+        bool "Real-wheel CAN telemetry without actuator commands"
+        depends on !CUBE_WHEEL_FAKE
+        default y
+
     config CUBE_MOTEUS_ID_X
         int "X wheel CAN ID (0 = not configured)"
         range 0 127

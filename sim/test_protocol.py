@@ -86,4 +86,18 @@ ok("moteus: comando de velocidade = 48 B, começa por modo=posição e 6 floats 
    and struct.unpack_from("<f", cmd, 10)[0] == 50.0 and cmd[-1] == 0x50)
 ok("moteus: stop = modo 0; id CAN 0x8001 (origem 0, destino 1, pede resposta)",
    cp.moteus_stop(False)[:3] == bytes([1, 0, 0]) and cp.lib().moteus_can_id(0, 1, 1) == 0x8001 and cp.lib().moteus_can_id(1, 0, 0) == 0x100)
+r, st = cp.moteus_parse(doc_reply + bytes.fromhex("2d04") + struct.pack("<f", 1.25))
+ok("moteus: corrente Q opcional preserva os grupos obrigatórios",
+   r == 0 and st.have_mode and st.have_motion and st.have_aux and st.iq_a == 1.25)
+wire = gs.WHEEL_DIAGNOSTICS_HEADER.pack(1, 0, 120.0, 0.1)
+wire += gs.WHEEL_DIAGNOSTICS_ROW.pack(3, 10, 0, -75.0, -.05, -2.0, 24.5, 28.0, 1.25) * 3
+diag = gs.decode_wheel_diagnostics(wire)
+ok("rodas: cabeçalho, unidades e ordem XYZ",
+   len(wire) == 91 and not diag.active and diag.max_rpm == 120.0 and diag.wheels[2].iq == 1.25
+   and diag.wheels[0].rpm == -75.0 and diag.wheels[0].position == -2.0)
+arm = list(gs.Parser().feed(gs.tc_manual_wheel_arm(17, 1, 0)))
+update = list(gs.Parser().feed(gs.tc_manual_wheel_update(18, 1, 0, -75.0)))
+ok("rodas: o pedido de armar não inclui movimento; a atualização mantém eixo e modo",
+   arm == [(gs.TC_WHEEL_MANUAL, 17, b"\x01\x00")] and
+   update == [(gs.TC_WHEEL_MANUAL, 18, struct.pack("<BBf", 1, 0, -75.0))])
 print(f"\n{passed} verificações OK")

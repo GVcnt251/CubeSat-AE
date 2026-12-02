@@ -10,6 +10,7 @@
 #include "target_detect.h"
 
 static const char *TAG = "camera";
+uint64_t camera_last_frame_us;
 static cc_det_ws_t s_ws;           /* workspace sÃ³ desta tarefa (o do nÃºcleo nÃ£o Ã© usado no firmware) */
 
 /* Seeed XIAO ESP32S3 Sense */
@@ -35,8 +36,20 @@ void camera_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
+    sensor_t *sensor = esp_camera_sensor_get();
+    if (sensor && sensor->id.PID == OV5640_PID && sensor->set_pll) {
+        /* Increase the sensor clock while keeping DVP close to 10 MHz. */
+        if (sensor->set_pll(sensor, 0, 33, 1, 0, 1, 1, 1, 12) != 0) {
+            ESP_LOGW(TAG, "Nao foi possivel aumentar a cadencia da OV5640");
+        }
+    }
     cc_det_cfg_t det_cfg;
     CORE_LOCK(); det_cfg = g_core.cfg.axis[2].det; CORE_UNLOCK();
+#ifdef CUBE_TRACK_DARK_TARGET
+    /* Bench profile for the matte black marker on the grey wall. */
+    det_cfg.dark_ratio = 0.66f;
+    det_cfg.min_rel_contrast = 0.35f;
+#endif
 
     uint32_t n = 0;
     for (;;) {
@@ -63,7 +76,8 @@ void camera_task(void *arg)
 
         cc_vision_t vis = { 0 };
         CORE_LOCK();
-        cc3_on_detection(&g_core, t_cap, (uint64_t)esp_timer_get_time(), &det, &vis);   /* leve */
+        camera_last_frame_us = (uint64_t)esp_timer_get_time();
+        cc3_on_detection(&g_core, t_cap, camera_last_frame_us, &det, &vis);
         CORE_UNLOCK();
 
         if (g_vision_hz) comms_send_vision(&vis, proc_us);
