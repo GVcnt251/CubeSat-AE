@@ -15,7 +15,7 @@ typedef struct {
     uint8_t  have_mode, have_motion, have_aux;
     uint8_t  mode, fault;
     float    position_rev, velocity_rev_s, torque_nm;
-    float    voltage_v, temp_c;
+    float    voltage_v, temp_c, iq_a;
 } moteus_status_t;
 
 /* ID CAN: bits 15..8 = origem (bit 15 pede resposta), 7..0 = destino */
@@ -25,6 +25,7 @@ uint32_t moteus_can_id(uint8_t src, uint8_t dst, int want_reply);
  * (já preenchido com NOP até um comprimento CAN-FD válido). buf >= 64 bytes. */
 /* Invalid numeric arguments produce a STOP frame (same query setting). */
 size_t moteus_pack_velocity(uint8_t *buf, float vel_rev_s, float max_torque_nm, float accel_rev_s2, int query);
+size_t moteus_pack_query(uint8_t *buf);
 size_t moteus_pack_stop(uint8_t *buf, int query);
 
 /* On error, *st is zero. Group flags require all 3 registers in that group. */

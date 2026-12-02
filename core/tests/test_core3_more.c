@@ -84,9 +84,19 @@ int main(void) {
   assert(fabsf(legacy.heading - .2f) < 1e-5f);
   cc3_quat_to_euler(c.q, yaw);
   assert(fabsf(yaw[0] - .3f) < 1e-5f);
+  /* The camera task can publish just after the control sample timestamp. */
+  cmd.type = CC_CMD_MODE;
+  cmd.a = CC_MODE_TRACK;
+  assert(cc3_command_legacy(&c, &cmd));
+  const float forward[3] = {1, 0, 0};
+  cc3_rotate(c.q, forward, c.target_world);
+  c.target_valid = c.cam_seen = 1;
+  c.last_cam = 3405200;
+  cc3_step_with_imu(&c, 3405000, &m, 1, &o);
+  assert(c.trk == CC_TRK_LOCKED);
   /* Tilt warning is informational in 3D; malformed wheel feedback is gated. */
   m.wheel_rps[1] = NAN;
-  cc3_step_with_imu(&c, 3405000, &m, 1, &o);
+  cc3_step_with_imu(&c, 3410000, &m, 1, &o);
   assert(c.tlm.axis[2].flags & CC_FLAG_TILT_HIGH);
   assert(c.tlm.motor_valid_mask == 5);
   cc3_config_default(&g);

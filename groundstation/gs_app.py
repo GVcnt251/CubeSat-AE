@@ -19,6 +19,7 @@ import gs_protocol as P
 from gs_link import SerialJsonLink, SerialLink, UdpLink
 from gs_wifi import FactoryWiFiLink
 from gs_instruments import Instruments, button, disabled
+from gs_manual_wheels import ManualWheels
 
 HIST = 600  # amostras por gráfico (30 s a 20 Hz)
 
@@ -388,7 +389,7 @@ class Cube3DWidget(QtWidgets.QWidget):
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self, link, title="Cubo - estação de terra", img_every=10, auto_track=False,webcam_only=False, managed_session=False, environment=0, simulation_port=5000):
+    def __init__(self, link, title="Cubo - estação de terra", img_every=10, auto_track=False,webcam_only=False, managed_session=False, environment=0, simulation_port=5000, track_keepalive=False):
         super().__init__()
         self.environment = environment
         self.simulation_port = simulation_port
@@ -445,6 +446,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_rx = None
         self.next_ping = time.monotonic() + 1.0
         self.track_pending = auto_track
+        self.track_keepalive = track_keepalive and environment == 1
+        self.track_request_seq = None
+        self.track_lease_active = False
+        self.track_lease_seen = False
+        self.next_track_lease = 0.0
         self.track_next_send = 0.0
         self.last_sim3 = None
         self.last_sim3_rx = None
@@ -508,6 +514,10 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addLayout(right,1)
         advanced = QtWidgets.QScrollArea(); advanced.setWidgetResizable(True)
         advanced.setWidget(self._build_advanced()); self.tabs.addTab(advanced, 'Definições avançadas')
+        self.manual_wheels = ManualWheels(self.send) if self.environment == 1 else None
+        if self.manual_wheels is not None:
+            self.tabs.addTab(self.manual_wheels, 'Rodas')
+            self.tabs.currentChanged.connect(lambda _: self.manual_wheels.stop())
         advanced.setEnabled(not self.read_only)
         self.instruments = Instruments(self)
 
@@ -529,21 +539,35 @@ class MainWindow(QtWidgets.QMainWindow):
             self.instruments.echo = (self.link.seq,time.monotonic())
         if make is P.tc_mode:
             self.instruments.put('Controlo','Modo pedido',P.MODES.get(args[0],'—'),time.monotonic())
+        return getattr(self.link, "seq", None)
 
     def fix_target(self):
         self.center_pending=False
+        self.sp_aim.setValue(0.0)
+        if self.environment:
+            self.track_pending = False
+            self.send(P.tc_aim, 0.0)
+            sequence = self.send(P.tc_mode, 5)
+            if self.track_keepalive and not self.track_lease_active:
+                self.track_request_seq = sequence
+            return
         self.track_pending = True
         self.track_next_send = 0.0
-        self.sp_aim.setValue(0.0)
 
     def stop_control(self):
+        if self.manual_wheels is not None:
+            self.manual_wheels.stop(send_idle=False)
         self.center_pending=False
         self.track_pending = False
+        self.track_request_seq = None
+        self.track_lease_active = False
         self.send(P.tc_mode, 1)
 
     def recalibrate(self):
         self.center_pending=False
         self.track_pending = False
+        self.track_request_seq = None
+        self.track_lease_active = False
         self.send(P.tc_recal)
 
     def _spin(self, lo, hi, val, dec=1, step=1.0, suffix=""):
@@ -1162,6 +1186,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def tick(self):
         now = time.monotonic()
+        if self.track_lease_active and now >= self.next_track_lease:
+            self.send(P.tc_track_keepalive)
+            self.next_track_lease = now + .12
         if now >= self.next_ping:
             self.send(P.tc_ping)
             if self.last_rx is None or now - self.last_rx > 2.0:
@@ -1206,12 +1233,25 @@ class MainWindow(QtWidgets.QMainWindow):
             self.instruments.ingest(kind,obj,now)
             if kind == "state":
                 self.on_state(obj)
+            elif kind == 'wheel_diagnostics' and self.manual_wheels is not None:
+                self.manual_wheels.on_report(obj, now)
             elif kind == 'sim3':
                 self.on_sim3(obj)
             elif kind == 'gimbal':
                 self.on_gimbal(obj)
             elif kind=='camera':self.on_camera(obj)
             elif kind=='video':self.on_video(*obj);got_image=True
+            elif kind == 'ack' and len(obj) == 3 and self.manual_wheels is not None and obj[0] == P.TC_WHEEL_MANUAL:
+                self.manual_wheels.on_ack(obj[1], obj[2], now)
+            elif kind == 'ack' and len(obj) == 3 and self.track_keepalive and obj[0] == P.TC_SET_MODE and obj[1] == self.track_request_seq:
+                self.track_request_seq = None
+                self.track_lease_active = obj[2] == 0
+                self.track_lease_seen = False
+                self.next_track_lease = 0.0
+                if not self.track_lease_active:
+                    self.instruments.put('Controlo', 'Modo pedido', 'TRACK recusado', now)
+            elif kind == 'ack' and len(obj) == 3 and self.track_keepalive and obj[0] == P.TC_TRACK_KEEPALIVE and obj[2]:
+                self.track_lease_active = False
             elif kind=='ack' and len(obj)==3 and obj[0]==P.SIM_CAMERA:
                 self.camera_pending=False
                 if obj[2]:self.camera_hint.setText('Não foi possível mudar de câmara. Verifica OpenCV, o número da webcam e os campos ópticos.')
@@ -1237,6 +1277,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.last_vis = self.pending_vis
                 got_image = True
 
+        if self.manual_wheels is not None:
+            self.manual_wheels.tick(now)
         self.instruments.refresh(now)
         # Atualiza o cursor amarelo em sincronia com a imagem (evita que o cursor se mova antes do corpo/frame)
         v = self.last_vis if self.img_every > 0 else self.pending_vis
@@ -1291,6 +1333,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.send(P.tc_mode, 5)
                 self.track_next_send = now + 0.5
         if s:
+            if self.track_lease_active and s.mode == 5:
+                self.track_lease_seen = True
+            elif self.track_lease_seen:
+                self.track_lease_active = self.track_lease_seen = False
             self.lbl["mode"].setText("FIXAR ALVO" if s.mode == 5 else P.MODES.get(s.mode, "?"))
             self.lbl["trk"].setText(P.TRK.get(s.trk, "?"))
             self.lbl["flags"].setText(" ".join(n for b, n in P.FLAGS.items() if s.flag(b)) or "—")
@@ -1348,6 +1394,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.lbl['control'].setText('Centrado na webcam' if stable else 'A centrar na webcam')
                 self.lbl['mode'].setText('CENTRO DA WEBCAM')
 
+    def changeEvent(self, e):
+        manual_wheels = getattr(self, 'manual_wheels', None)
+        if (e.type() == QtCore.QEvent.ActivationChange and not self.isActiveWindow()
+                and manual_wheels is not None):
+            manual_wheels.stop()
+        super().changeEvent(e)
     def _refresh_usb_pose(self, now):
         firmware_pose = self.usb_attitude_rx is not None and now - self.usb_attitude_rx <= 2
         link_fresh = self.last_rx is not None and now - self.last_rx <= 2
@@ -1386,6 +1438,8 @@ class MainWindow(QtWidgets.QMainWindow):
             label.setText(value)
 
     def closeEvent(self, e):
+        if self.manual_wheels is not None:
+            self.manual_wheels.stop()
         self.timer.stop()
         self.cube3d.animation.stop()
         self._toggle_log(False)
@@ -1397,6 +1451,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=5000)
     ap.add_argument("--serial", default=None, help="porta série (ex.: COM5) em vez de UDP")
+    ap.add_argument("--baud", type=int, default=921600)
+    ap.add_argument("--img-every", type=int, help="enviar 1 imagem a cada N frames")
     ap.add_argument("--wifi-factory", nargs='?', const='192.168.4.1',
                     help="liga ao firmware de fábrica por Wi-Fi (IP opcional)")
     ap.add_argument("--baud", type=int)
@@ -1407,6 +1463,7 @@ def main():
     ap.add_argument('--webcam',action='store_true')
     ap.add_argument('--camera-index',type=int,default=0)
     ap.add_argument('--managed-session', action='store_true', help='troca de sessão gerida pelo lançador')
+    ap.add_argument('--track-keepalive', action='store_true', help='manter TRACK em firmware compatível')
     a = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
     if a.serial:
@@ -1420,9 +1477,11 @@ def main():
     label = a.serial or a.wifi_factory or f'{a.host}:{a.port}'
     while True:
         webcam = a.webcam and not environment
-        w = MainWindow(link, f'CubeSat · Ground Station · {label}', img_every=a.img_every,
+        img_every = a.img_every if a.img_every is not None else (1 if environment else 2)
+        w = MainWindow(link, f'CubeSat · Ground Station · {label}', img_every=img_every,
                        auto_track=a.auto_track and not environment, webcam_only=webcam,
-                       managed_session=a.managed_session, environment=environment, simulation_port=a.port)
+                       managed_session=a.managed_session, environment=environment, simulation_port=a.port,
+                       track_keepalive=a.track_keepalive)
         w.webcam_index.setValue(max(0,min(9,a.camera_index)))
         if webcam:
             QtCore.QTimer.singleShot(200, lambda: w.webcam_button.setChecked(True))

@@ -74,7 +74,7 @@ class MoteusStatus(C.Structure):
     _fields_ = [("have_mode", C.c_uint8), ("have_motion", C.c_uint8), ("have_aux", C.c_uint8),
                 ("mode", C.c_uint8), ("fault", C.c_uint8),
                 ("position_rev", C.c_float), ("velocity_rev_s", C.c_float), ("torque_nm", C.c_float),
-                ("voltage_v", C.c_float), ("temp_c", C.c_float)]
+                ("voltage_v", C.c_float), ("temp_c", C.c_float), ("iq_a", C.c_float)]
 
 
 class ParserT(C.Structure):

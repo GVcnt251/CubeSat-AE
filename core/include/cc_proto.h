@@ -3,7 +3,8 @@
  *
  * Trama:  A5 5A | LEN | TYPE | SEQ | PAYLOAD[LEN] | CRC16 (LE)
  *   CRC16-CCITT-FALSE (poly 0x1021, init 0xFFFF) calculado sobre LEN..PAYLOAD.
- * Little-endian. Funciona sobre UDP (1 trama por datagrama) ou série (fluxo de bytes).
+ * Little-endian. Funciona sobre UDP (uma ou mais tramas completas por datagrama)
+ * ou série (fluxo de bytes).
  */
 #ifndef CC_PROTO_H
 #define CC_PROTO_H
