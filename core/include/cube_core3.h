@@ -90,6 +90,7 @@ uint32_t cc3_sizeof_tlm(void);
 /* Reference frame/rotation helpers, also used by host verification. */
 void cc3_quat_from_euler(const float rpy[3], float q[4]);
 void cc3_quat_to_euler(const float q[4], float rpy[3]);
+void cc3_rotation_error(const float q[4], const float desired[4], float error[3]);
 void cc3_rotate(const float q[4], const float v[3], float out[3]);
 #ifdef __cplusplus
 }

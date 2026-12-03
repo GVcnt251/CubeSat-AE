@@ -81,6 +81,7 @@ class Instruments:
         self.pulse_end = 0
         self.last_refresh = self.last_vector = 0
         self.motor_mask = 0
+        self.wheel_states = ()
         self.vector_manual = False
         self.echo = None
         self.tree = W.QTreeWidget()
@@ -189,6 +190,7 @@ class Instruments:
                 status, mask, states = obj
                 self.vector_manual = all(s.mode==2 for s in states)
                 self.motor_mask = mask if status == 0 else 0
+                self.wheel_states = states
                 self.last_vector = now
                 if status != 0:
                     return

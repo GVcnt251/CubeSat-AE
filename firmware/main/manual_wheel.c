@@ -92,7 +92,8 @@ bool manual_wheel_step(uint64_t now, cc_imu_status_t imu_status,
     const float speed_limit = MANUAL_WHEEL_MAX_RPM * rpm_to_rad_s;
     bool body_ok = imu_status == CC_IMU_OK;
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
-        body_ok = body_ok && isfinite(g_core.rate[i]) && fabsf(g_core.rate[i]) < 0.15f;
+        body_ok = body_ok && isfinite(g_core.rate[i]) &&
+                  fabsf(g_core.rate[i]) < BENCH_BODY_RATE_CUTOFF_RAD_S;
 
     memset(out, 0, sizeof *out);
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)

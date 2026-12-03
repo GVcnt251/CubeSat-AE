@@ -22,6 +22,7 @@
 #include "imu.h"
 #include "manual_wheel.h"
 #include "bench_trace.h"
+#include "track_pointing.h"
 #include "wheel.h"
 #include "esp_err.h"
 
@@ -37,26 +38,17 @@ static bool s_imu_ok;
 #error "Live TRACK must be the only real-wheel actuation path"
 #endif
 _Static_assert(CUBE_TRACK_LIVE_AXES > 0 && CUBE_TRACK_LIVE_AXES <= 7, "Invalid TRACK axis mask");
-#define TRACK_CENTERED_ERROR_RAD 0.006f
-#define TRACK_SCAN_PI 3.14159265f
-#define TRACK_SCAN_RATE_RAD_S 0.060f
-#define TRACK_SCAN_TORQUE_NM 0.045f
-#define TRACK_SCAN_RATE_GAIN 0.60f
-#define TRACK_SCAN_PULSE_US 60000u
-#define TRACK_SCAN_STEP_US 100000u
-#define TRACK_SCAN_PITCH_LIMIT_RAD 1.04719755f /* 60 degrees */
-#define TRACK_SCAN_PITCH_SPACING_RAD 0.34906585f /* 20 degrees */
+_Static_assert(CUBE_TRACK_LIVE_AXES != 7 || (CONFIG_CUBE_MOTEUS_ID_X && CONFIG_CUBE_MOTEUS_ID_Y),
+               "Three-axis TRACK requires configured X and Y motor IDs in sdkconfig");
 static uint64_t s_live_lease_until;
 static uint64_t s_live_stop_until;
 static unsigned s_live_stop_axes;
-static bool s_live_started, s_live_acquired;
-static float s_live_min_error;
+static bool s_live_started;
+static track_recovery_t s_recovery;
+static uint64_t s_live_drive_us;
+static track_drive_t s_live_drive;
 static const char *s_live_stop_reason = "";
-static struct {
-    float last_yaw, yaw_position, yaw_direction, pitch_goal, pitch_direction, roll_goal;
-    float torque[WHEEL_AXIS_COUNT];
-    uint64_t next_step_us, pulse_end_us;
-} s_track_scan;
+static track_scan_t s_track_scan;
 #ifdef CUBE_WHEEL_MANUAL
 bool track_live_busy(void)
 {
@@ -175,11 +167,6 @@ static void track_live_sample_encoder(const wheel_state_t *z)
     s_z_points[s_z_count++ % 4] = point;
 }
 
-static bool track_live_target_fresh(uint64_t now)
-{
-    return g_core.target_valid && now >= g_core.last_cam &&
-           now - g_core.last_cam < 160000;
-}
 
 static bool track_live_camera_fresh(uint64_t now)
 {
@@ -192,62 +179,32 @@ const char *track_live_stop_reason(void)
     return s_live_stop_reason;
 }
 
-static void track_live_scan(uint64_t now, cc3_out_t *out)
+static void track_live_drive(uint64_t now, bool searching, const float requested_rate[3],
+                             const wheel_state_t wheels[WHEEL_AXIS_COUNT], cc3_out_t *out)
 {
-    float attitude[3];
-    cc3_quat_to_euler(g_core.q, attitude);
-    const float yaw = attitude[WHEEL_AXIS_Z];
-    s_track_scan.yaw_position += remainderf(yaw - s_track_scan.last_yaw, 2.0f * TRACK_SCAN_PI);
-    s_track_scan.last_yaw = yaw;
-    if (s_track_scan.yaw_direction * s_track_scan.yaw_position >= TRACK_SCAN_PI) {
-        s_track_scan.yaw_direction = -s_track_scan.yaw_direction;
-        const float pitch = s_track_scan.pitch_goal + s_track_scan.pitch_direction * TRACK_SCAN_PITCH_SPACING_RAD;
-        s_track_scan.pitch_goal = fminf(TRACK_SCAN_PITCH_LIMIT_RAD, fmaxf(-TRACK_SCAN_PITCH_LIMIT_RAD, pitch));
-        if (fabsf(s_track_scan.pitch_goal) >= TRACK_SCAN_PITCH_LIMIT_RAD)
-            s_track_scan.pitch_direction = -s_track_scan.pitch_direction;
-    }
-
-    /* A yaw sweep along each elevation, in camera coordinates through the attitude estimate. */
-    const float pitch_error = s_track_scan.pitch_goal - attitude[WHEEL_AXIS_Y];
-    const float pitch_rate = fminf(TRACK_SCAN_RATE_RAD_S, fmaxf(-TRACK_SCAN_RATE_RAD_S, 0.8f * pitch_error));
-    const float yaw_rate = s_track_scan.yaw_direction * TRACK_SCAN_RATE_RAD_S;
-    const float world_rate[3] = { -sinf(yaw) * pitch_rate, cosf(yaw) * pitch_rate, yaw_rate };
-    const float world_to_body[4] = { g_core.q[0], -g_core.q[1], -g_core.q[2], -g_core.q[3] };
-    float body_rate[3];
-    cc3_rotate(world_to_body, world_rate, body_rate);
-    const float roll_error = remainderf(s_track_scan.roll_goal - attitude[WHEEL_AXIS_X], 2.0f * TRACK_SCAN_PI);
-    body_rate[WHEEL_AXIS_X] += fminf(TRACK_SCAN_RATE_RAD_S,
-        fmaxf(-TRACK_SCAN_RATE_RAD_S, 0.8f * roll_error));
-
-    if (now >= s_track_scan.next_step_us) {
-        s_track_scan.next_step_us = now + TRACK_SCAN_STEP_US;
-        s_track_scan.pulse_end_us = now + TRACK_SCAN_PULSE_US;
-        for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) {
-            const float error = body_rate[axis] - g_core.rate[axis];
-            const float magnitude = fminf(TRACK_SCAN_TORQUE_NM, TRACK_SCAN_RATE_GAIN * fabsf(error));
-            s_track_scan.torque[axis] = fabsf(error) < 0.020f ? 0.0f : copysignf(magnitude, -error);
-        }
-    }
-
-    memset(out, 0, sizeof(*out));
-    g_core.trk = CC_TRK_SEARCH;
-    for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) {
-        cc_out_t *wheel = &out->axis[axis];
-        if (CUBE_TRACK_LIVE_AXES & (1u << axis)) {
-            wheel->enable = 1;
-            wheel->torque_max_nm = TRACK_SCAN_TORQUE_NM;
-        }
-        g_core.tlm.axis[axis].trk = CC_TRK_SEARCH;
-        g_core.tlm.axis[axis].wheel_cmd_rps = wheel->wheel_cmd_rps;
-    }
-    const float coast[WHEEL_AXIS_COUNT] = {0};
-    const float *torque = now < s_track_scan.pulse_end_us ? s_track_scan.torque : coast;
-    wheel_track_search_torque(torque);
+    const float dt = (now - s_live_drive_us) * 1.0e-6f;
+    s_live_drive_us = now;
+    track_drive_step(&s_live_drive, CUBE_TRACK_LIVE_AXES, CUBE_TRACK_LIVE_AXES, searching, requested_rate,
+                     g_core.rate, wheels, dt, out);
+    wheel_track_feedforward(s_live_drive.feedforward_nm);
+    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
+        g_core.tlm.axis[i].wheel_cmd_rps = out->axis[i].wheel_cmd_rps;
 #ifdef CUBE_BENCH_TRACE
-    for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) {
-        bench_trace_torque(axis, torque[axis]);
-    }
+        bench_trace_torque(i, s_live_drive.feedforward_nm[i]);
 #endif
+    }
+}
+
+static void track_live_scan(uint64_t now, const wheel_state_t wheels[WHEEL_AXIS_COUNT], cc3_out_t *out)
+{
+    float body_rate[3];
+    float measured_rev_s[WHEEL_AXIS_COUNT];
+    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
+        measured_rev_s[i] = wheels[i].vel_rps / TRACK_RAD_PER_REV;
+    track_scan_rate(&s_track_scan, g_core.q, now, measured_rev_s, g_core.rate, body_rate);
+    g_core.trk = CC_TRK_SEARCH;
+    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) g_core.tlm.axis[i].trk = CC_TRK_SEARCH;
+    track_live_drive(now, true, body_rate, wheels, out);
 }
 
 static void track_live_reset_encoder(void)
@@ -376,20 +333,10 @@ bool track_live_request(void)
     if (!cc3_command_legacy(&g_core, &track)) return false;
     s_live_lease_until = now + 450000;
     s_live_started = false;
-    s_live_acquired = false;
-    s_live_min_error = INFINITY;
+    s_recovery = (track_recovery_t){0};
     s_live_stop_reason = "";
-    s_track_scan.next_step_us = 0;
-    memset(s_track_scan.torque, 0, sizeof(s_track_scan.torque));
-    float attitude[3];
-    cc3_quat_to_euler(g_core.q, attitude);
-    s_track_scan.last_yaw = attitude[WHEEL_AXIS_Z];
-    s_track_scan.roll_goal = attitude[WHEEL_AXIS_X];
-    s_track_scan.yaw_position = 0.0f;
-    s_track_scan.yaw_direction = 1.0f;
-    s_track_scan.pitch_goal = fminf(TRACK_SCAN_PITCH_LIMIT_RAD,
-        fmaxf(-TRACK_SCAN_PITCH_LIMIT_RAD, attitude[WHEEL_AXIS_Y]));
-    s_track_scan.pitch_direction = s_track_scan.pitch_goal >= TRACK_SCAN_PITCH_LIMIT_RAD ? -1.0f : 1.0f;
+    s_live_drive_us = now;
+    track_scan_start(&s_track_scan, g_core.q, now);
     track_live_reset_encoder();
 #ifdef CUBE_BENCH_TRACE
     bench_trace_start(now, BENCH_TRACE_TRACK, 0xff);
@@ -415,7 +362,6 @@ bool track_live_keepalive(void)
 static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                             const wheel_state_t wheels[WHEEL_AXIS_COUNT], cc3_out_t *out)
 {
-    wheel_track_search_torque(NULL);
 #ifdef CUBE_GIMBAL_TEST
     if (s_live_stop_until && s_live_stop_axes == GIMBAL_XYZ_AXES)
         wheel_gimbal_select_xyz(GIMBAL_XYZ_COMMAND_LIMIT_REV_S);
@@ -425,7 +371,8 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
 #endif
     if (s_live_lease_until) {
         const char *reason = NULL;
-        float error_sq = 0.0f;
+        float optical_error[3] = {0};
+        if (g_core.target_valid) track_ray_error(g_core.q, g_core.target_world, g_core.aim, optical_error);
         bool gimbal_test = false;
         unsigned axis_mask = CUBE_TRACK_LIVE_AXES;
         unsigned observed_axis = WHEEL_AXIS_Z;
@@ -536,9 +483,14 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
 #endif
         for (unsigned axis = 0; !reason && axis < WHEEL_AXIS_COUNT; ++axis) {
             if (!wheels[axis].valid) reason = "wheel_feedback";
-            else if (!isfinite(g_core.rate[axis]) || fabsf(g_core.rate[axis]) >= 0.15f) reason = "body_rate";
+            else if (!isfinite(g_core.rate[axis]) || (gimbal_test &&
+                     fabsf(g_core.rate[axis]) >= BENCH_BODY_RATE_CUTOFF_RAD_S)) {
+                reason = "body_rate";
+                ESP_LOGW(TAG, "Body rate cutoff %c: %.4f rev/s", "XYZ"[axis],
+                         (double)(g_core.rate[axis] / TRACK_RAD_PER_REV));
+            }
             else if ((axis_mask & (1u << axis)) != 0) {
-                float speed_cutoff = TRACK_WHEEL_CUTOFF_RAD_S;
+                float speed_cutoff = TRACK_WHEEL_CUTOFF_REV_S * TRACK_RAD_PER_REV;
 #ifdef CUBE_GIMBAL_TEST
                 if (gimbal_test) {
                     speed_cutoff = GIMBAL_LOW_SPEED_CUTOFF_RAD_S;
@@ -559,23 +511,36 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                                              fabsf(wheels[axis].vel_rps) > 0.16f))
                     reason = "wheel_not_stopped";
                 else if (!isfinite(g_core.err[axis])) reason = "error";
-                else error_sq += g_core.err[axis] * g_core.err[axis];
+
             }
         }
         if (!reason && !gimbal_test) {
-            if (track_live_target_fresh(now) && g_core.trk == CC_TRK_LOCKED) {
-                s_live_acquired = true;
-            } else if (s_live_acquired) {
-                reason = "target";
-            } else {
-                track_live_scan(now, out);
+            if (!s_live_started) track_drive_start(&s_live_drive, wheels);
+            /* camera_last_frame_us and last_cam match only if the most recent
+             * complete frame was accepted. Both are published under CORE_LOCK. */
+            const bool visible = g_core.target_valid && g_core.trk == CC_TRK_LOCKED &&
+                                 g_core.last_cam == camera_last_frame_us;
+            const track_action_t previous = s_recovery.previous;
+            const track_action_t action = track_recovery_step(&s_recovery, now, visible,
+                                                             g_core.q, g_core.rate);
+            if (action == TRACK_RATE_FAULT) {
+                reason = "body_rate";
+            } else if (action == TRACK_SCAN) {
+                if (previous == TRACK_DAMP) s_track_scan.start_us = now;
+                else if (previous != TRACK_SCAN) track_scan_start(&s_track_scan, g_core.q, now);
+                track_live_scan(now, wheels, out);
                 s_live_started = true;
                 return true;
+            } else if (action != TRACK_POINT) {
+                if (action == TRACK_HOLD)
+                    cc3_rotation_error(g_core.q, s_recovery.hold_q, optical_error);
+                else
+                    memset(optical_error, 0, sizeof optical_error);
+                g_core.trk = CC_TRK_COAST;
+                for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
+                    g_core.tlm.axis[i].trk = CC_TRK_COAST;
             }
         }
-        const float error = sqrtf(error_sq);
-        if (!reason && !gimbal_test && error < TRACK_CENTERED_ERROR_RAD) reason = "centered";
-        if (!reason && !gimbal_test && s_live_started && error > s_live_min_error + 0.018f) reason = "error_increased";
 #ifdef CUBE_GIMBAL_TEST
         if (!reason && attitude_x) {
             const float wheel_speed = fabsf(wheels[WHEEL_AXIS_X].vel_rps);
@@ -626,7 +591,6 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
         }
 #endif
         if (!reason) {
-            s_live_min_error = s_live_started ? fminf(s_live_min_error, error) : error;
             s_live_started = true;
 #ifdef CUBE_GIMBAL_TEST
             if (attitude_x) {
@@ -758,18 +722,10 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                 return true;
             }
 #endif
-            for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) {
-                cc_out_t *wheel = &out->axis[axis];
-                if (!(CUBE_TRACK_LIVE_AXES & (1u << axis)) || !wheel->enable ||
-                    fabsf(g_core.err[axis]) < TRACK_CENTERED_ERROR_RAD) {
-                    memset(wheel, 0, sizeof(*wheel));
-                } else {
-                    /* The reaction wheel accelerates opposite to the desired body rotation. */
-                    wheel->wheel_cmd_rps = copysignf(TRACK_WHEEL_LIMIT_RAD_S, -g_core.err[axis]);
-                    wheel->torque_max_nm = TRACK_WHEEL_TORQUE_NM;
-                }
-                g_core.tlm.axis[axis].wheel_cmd_rps = wheel->wheel_cmd_rps;
-            }
+            float requested_rate[WHEEL_AXIS_COUNT];
+            for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
+                requested_rate[i] = track_pointing_rate(optical_error[i]);
+            track_live_drive(now, false, requested_rate, wheels, out);
             return true;
         }
         s_live_lease_until = 0;
@@ -819,7 +775,7 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
 #endif
         const cc_cmd_t idle = {.type = CC_CMD_MODE, .a = CC_MODE_IDLE};
         cc3_command_legacy(&g_core, &idle);
-        ESP_LOGI(TAG, "TRACK stop: %s axis=%c rpm=%.3f position_rpm=%.3f window_rpm=%.3f torque=%.4f",
+        ESP_LOGI(TAG, "TRACK stop: %s encoder_axis=%c rpm=%.3f position_rpm=%.3f window_rpm=%.3f torque=%.4f",
                  reason, "XYZ"[observed_axis], (double)wheels[observed_axis].vel_rps * 9.5492966, (double)s_z_encoder_rpm,
                  (double)s_z_window_rpm, (double)wheels[observed_axis].torque_nm);
     }
@@ -1036,6 +992,7 @@ static void control_task(void *arg)
         const bool probe_command = track_probe_step(
             (uint64_t)esp_timer_get_time(), imu_status, w, &out);
 #elif defined(CUBE_TRACK_LIVE)
+        wheel_track_feedforward(NULL);
         const uint64_t live_now = (uint64_t)esp_timer_get_time();
 #ifdef CUBE_BENCH_TRACE
         bench_trace_begin_cycle();

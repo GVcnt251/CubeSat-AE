@@ -1,6 +1,6 @@
 # CubeSat-AE — Integração e ensaios de bancada
 
-1 de dezembro de 2026
+Ensaios de 1 e 2 de dezembro. Perfil de bancada revisto em 3 de dezembro de 2026.
 
 ## Objetivo
 
@@ -11,8 +11,8 @@ Validar a cadeia câmara → TRACK → rodas de reação no gimbal. No primeiro 
 - **Firmware e sensores.** Integração das três rodas moteus com MCP2518FD, leitura de velocidade, posição, binário e falhas, mapeamento e diagnóstico da IMU e ajuste da cadência de captura. Os modos de ensaio físico usam opções de compilação dedicadas.
 - **Comandos e telemetria.** Estado das três rodas, comandos manuais e renovação do comando TRACK por UDP. O código de procura aceita o arranque com imagem válida e sem alvo. O motivo de paragem pode ser consultado pelo par `TC_TRACK_STOP_REASON` / `TM_TRACK_STOP_REASON`.
 - **Ground Station e demo manual.** Comando local por Wi-Fi, leitura do estado das rodas e demo EVOLEO com cursores de velocidade e binário. O cursor aplica a referência em degrau e mantém o último valor ao largar. Zero e STOP terminam o comando. A perda de renovação termina a atuação.
-- **Procura no TRACK.** A versão proposta usa impulsos de binário nos eixos X, Y e Z. A partir do erro entre as velocidades angulares desejadas e as medidas pela IMU, calcula um binário com sinal e amplitude próprios para cada roda. A procura muda azimute e elevação enquanto corrige o roll em relação à atitude inicial. Os parâmetros de partida são impulsos de 60 ms a cada 100 ms e teto de 0,045 N·m por roda. Precisam de validação no gimbal.
-- **Transição para pontaria.** Uma deteção recente aceite pelo estimador transfere o controlo para o TRACK. A referência de correção é um degrau até 5000 rpm com teto de 0,50 N·m. Os cortes de velocidade da roda, velocidade angular da estrutura, perda de telemetria e presença de imagem continuam a aplicar-se. A paragem gradual ao centrar ainda precisa de validação no equipamento.
+- **Procura no TRACK.** Os ensaios abaixo usaram impulsos de binário ou degraus de velocidade. O perfil `track-hold-v4` faz a varredura de azimute e elevação com referências de velocidade nos três moteus.
+- **Transição para pontaria.** Nos ensaios históricos, uma deteção recente aceite pelo estimador iniciava a correção com um degrau até 5000 rpm e teto de 0,50 N·m. O perfil atual aplica a malha progressiva descrita abaixo.
 
 ## Resultados no equipamento
 
@@ -28,13 +28,34 @@ Os degraus de velocidade mostraram que as rodas conseguem acelerar e que o firmw
 
 ## Repetição
 
-Para ensaiar a procura com as três rodas, compilar o firmware para ESP32-S3 com o perfil de pinos do banco e as opções `CUBE_TRACK_LIVE=ON`, `CUBE_TRACK_LIVE_AXES=7`, `CUBE_TRACK_DARK_TARGET=ON` e `CUBE_GIMBAL_TEST=OFF`. Na Ground Station, usar a ligação do CubeSat com `--track-keepalive`. A imagem inicial deve mostrar uma cena sem o ponto e a telemetria deve indicar IDLE, IMU disponível e resposta CAN dos três eixos.
+O perfil `track-hold-v4` usa o ID 1 em cada um dos três barramentos CAN independentes, com sinais X/Y/Z de +1/+1/−1. O ficheiro `firmware/sdkconfig.track-bench` reproduz esta seleção. O ensaio começa em IDLE, com a IMU disponível, máscara CAN igual a 7 e imagem recente sem o ponto. Na Ground Station, a ligação UDP ao CubeSat renova TRACK a cada 120 ms depois do ACK ao pedido.
+
+Para compilar a partir de `firmware`, num terminal ESP-IDF 6.1 em PowerShell, usar um diretório de build dedicado. A configuração existente nesse diretório tem precedência sobre os defaults.
+
+```powershell
+idf.py -B build/track-xyz -D IDF_TARGET=esp32s3 -D SDKCONFIG="$PWD/build/track-xyz/sdkconfig" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.track-bench" -D PROJECT_VER=track-hold-v4 -D CUBE_TRACK_LIVE=ON -D CUBE_TRACK_LIVE_AXES=7 -D CUBE_TRACK_DARK_TARGET=ON -D CUBE_BENCH_TRACE=ON -D CUBE_WHEEL_MANUAL=ON -D CUBE_GIMBAL_TEST=OFF build
+```
 
 Registar a atitude, a velocidade angular da estrutura, as RPM e o binário medidos por roda, as deteções aceites e o motivo de paragem. O ensaio termina com sucesso quando a estrutura varre a cena, encontra o ponto fixo e passa à correção. A velocidade máxima atingida pelas rodas é uma medida do ensaio.
 
 ### Captura para o próximo ensaio
 
-Acrescentar `-DCUBE_BENCH_TRACE=ON` ao build de bancada. Para as rampas manuais, incluir também `-DCUBE_WHEEL_MANUAL=ON`. Usar o perfil real de CAN e IMU dos ensaios anteriores.
+SEARCH pede 0,060 rad/s em torno da vertical da bancada e corrige simultaneamente o desvio da inclinação inicial. A procura mantém a elevação. Perto de 7 rev/s de referência na roda dominante, inverte o sentido se o avanço em yaw descer abaixo de 25% do pedido. Com pouco avanço, cada eixo pode receber binário adicional progressivo até 0,060 N·m em quatro segundos enquanto o encoder acompanha a rampa. O reforço diminui junto do teto de referência de 8 rev/s.
+
+Quando o estimador aceita o alvo, a pontaria minimiza o desvio entre a direção do ponto e o eixo ótico da câmara, compensando a atitude atual. Quando uma imagem completa deixa de dar uma deteção aceite, guarda a atitude e mantém-na por 3 s. Uma nova deteção aceite retoma a pontaria. Se a oclusão persistir, retoma SEARCH. Durante um empurrão que exceda 18°/s, amortece a rotação. Ao baixar de 0,060 rad/s, retoma a pontaria ou mantém a atitude atingida até voltar a ver o alvo. Na captura da v1 o motivo registado foi `target` aos 41,008 s, com 311 renovações e intervalo máximo de 193,2 ms.
+
+O giroscópio e a geometria usam rad/s e radianos. A referência angular por eixo tem teto de 0,060 rad/s. O comando de roda usa rev/s, com aceleração até 4 rev/s² e uma banda de avanço de 0,5 rev/s face à leitura CAN. Os campos do protocolo mantêm as unidades definidas no ICD. O CSV de bancada inclui também `body_rate_*_rev_s`, `wheel_*_rev_s` e `requested_*_rev_s`. O painel do CubeSat por UDP mostra velocidade medida e pedida em rev/s.
+
+| Proteção | Perfil normal de bancada |
+|---|---|
+| Velocidade da roda | Referência TRACK até 8 rev/s (480 rpm). Corte às 3500 rpm medidas. |
+| Binário por roda | Teto total de 0,045 a 0,40 N·m em quatro segundos de procura com avanço insuficiente. O reforço explícito até 0,060 N·m conta para esse total. Na pontaria o teto é 0,045 N·m. O modo manual admite até 0,40 N·m por roda. |
+| Velocidade angular do cubo | Em TRACK, amortecimento a 0,050 rev/s (18°/s) em qualquer eixo. O limite excedido durante 2 s consecutivos ou uma leitura não finita termina TRACK. Os ensaios manuais e dedicados do gimbal conservam o limiar anterior de 0,15 rad/s. |
+| Comunicação e sensores | Renovação TRACK em 450 ms, watchdog moteus de 50 ms, confirmação STOP por CAN. A perda da IMU, do feedback CAN ou do fluxo de imagens termina TRACK. Uma perda de deteção com a câmara operacional permite reaquisição. |
+
+O corte anterior de 8,59°/s terminou uma procura com 10,14°/s medidos em Y. As capturas locais de 2 de dezembro também incluem picos após a decisão de paragem. O novo valor de 18°/s é um parâmetro experimental do controlo do corpo. Na captura da v2, X e Y chegaram a cerca de 50 rev/s e a paragem foi por velocidade do corpo em Y. A v3 reserva uma margem maior com referência máxima de 8 rev/s. O repositório privado dos colegas não estava disponível para confirmar os valores usados no outro cubo.
+
+O teste `sim/test_track_pointing.c` exercita as rampas e a conservação das referências, os limites em ambos os sentidos, a inversão da varredura e a transição de procura para centragem num modelo de gimbal sem atrito. O ensaio físico deve verificar o avanço da imagem e o erro de centragem depois da primeira deteção.
 
 Para confirmar os sinais, fechar a Ground Station, deixar o cubo em IDLE com a roda parada e testar uma roda de cada vez. A partir da raiz do repositório, substituir `IP_DO_CUBO` pelo IP da bancada. Os dois comandos exemplificam rampas curtas de sinais opostos para X. Escolher as referências de acordo com o ensaio e confirmar o repouso entre execuções.
 

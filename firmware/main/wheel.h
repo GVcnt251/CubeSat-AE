@@ -11,16 +11,21 @@ enum {
 };
 
 #ifdef CUBE_TRACK_LIVE
-#define TRACK_WHEEL_LIMIT_RAD_S 523.5987756f  /* 5000 rpm */
-#define TRACK_WHEEL_CUTOFF_RAD_S 544.5427266f /* 5200 rpm */
-#define TRACK_WHEEL_TORQUE_NM 0.50f
-/* Pass NULL to leave torque-controlled search. Values use body-axis signs. */
-void wheel_track_search_torque(const float torque_nm[WHEEL_AXIS_COUNT]);
+void wheel_track_feedforward(const float torque_nm[3]);
+#define TRACK_RAD_PER_REV 6.28318530718f
+#define TRACK_COMMAND_REV_S 8.0f
+#define TRACK_WHEEL_LIMIT_REV_S 50.0f
+#define TRACK_WHEEL_CUTOFF_REV_S (3500.0f / 60.0f)
+#define TRACK_WHEEL_ACCEL_REV_S2 4.0f
+#define TRACK_WHEEL_TORQUE_NM 0.045f
+#define BENCH_WHEEL_MAX_TORQUE_NM 0.40f
+#define TRACK_BODY_CUTOFF_REV_S 0.05f
+#define BENCH_BODY_RATE_CUTOFF_RAD_S 0.15f /* Manual and dedicated gimbal tests. */
 #endif
 
 #ifdef CUBE_WHEEL_MANUAL
-#define MANUAL_WHEEL_MAX_RPM 6000.0f
-#define MANUAL_WHEEL_MAX_NM 0.50f
+#define MANUAL_WHEEL_MAX_RPM 3000.0f
+#define MANUAL_WHEEL_MAX_NM BENCH_WHEEL_MAX_TORQUE_NM
 #endif
 
 typedef struct {

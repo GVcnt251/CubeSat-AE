@@ -389,7 +389,7 @@ class Cube3DWidget(QtWidgets.QWidget):
 
 
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self, link, title="Cubo - estação de terra", img_every=10, auto_track=False,webcam_only=False, managed_session=False, environment=0, simulation_port=5000, track_keepalive=False):
+    def __init__(self, link, title="Cubo - estação de terra", img_every=10, auto_track=False,webcam_only=False, managed_session=False, environment=0, simulation_port=5000, track_keepalive=True):
         super().__init__()
         self.environment = environment
         self.simulation_port = simulation_port
@@ -446,7 +446,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.last_rx = None
         self.next_ping = time.monotonic() + 1.0
         self.track_pending = auto_track
-        self.track_keepalive = track_keepalive and environment == 1
+        self.track_keepalive = track_keepalive and environment == 1 and isinstance(link, UdpLink)
         self.track_request_seq = None
         self.track_lease_active = False
         self.track_lease_seen = False
@@ -1367,9 +1367,19 @@ class MainWindow(QtWidgets.QMainWindow):
             if s and s.mode==5 and s.flag(0) and s.trk!=3:
                 stable=max(map(abs,multi.errors))<=2 and max(map(abs,multi.rates))<=1
                 self.lbl['control'].setText('Estabilizado no alvo' if stable else 'A corrigir orientação')
+        elif self.environment == 1 and now - self.instruments.last_vector < 1:
+            axes = [axis for i, axis in enumerate('XYZ') if self.instruments.motor_mask & (1 << i)]
+            summary = f'{len(axes)}/3 rodas CAN'
+            if axes:
+                summary += ' · ' + ' / '.join(axes)
+            self.saturation.setText(summary)
+            self.metric_wheel.setText('\n'.join(
+                f'{axis}  {state.wheel_rpm / 60:+.2f} / {state.wheel_cmd_rpm / 60:+.2f} rev/s'
+                if axis in axes else f'{axis}  —'
+                for axis, state in zip('XYZ', self.instruments.wheel_states)))
         else:
             self.saturation.setText('Sem telemetria de 3 rodas')
-            if self.last_sim3_rx is not None:
+            if self.last_sim3_rx is not None or (self.environment == 1 and not self.read_only):
                 self.metric_wheel.setText('A aguardar telemetria')
         if self.last_rx is None or now-self.last_rx>2:
             self.lbl['control'].setText('A aguardar ligação')
@@ -1378,8 +1388,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.reference_status.setText('Sem telemetria do gimbal · última posição retida')
         if self.pending_vis:
             pv = self.pending_vis
-            self.lbl["vision"].setText(f"{'ACHOU' if pv.found else 'não vê'}  {fps:4.1f} fps  {pv.proc_us / 1000:.1f} ms  err={pv.err_x:+.1f}°")
-            self.camera_status.setText(f'{"Alvo detetado" if pv.found else "Alvo não visível"}  ·  {fps:.0f} imagens/s processadas')
+            vision_status = 'Alvo aceite' if pv.accepted else 'Candidato por validar' if pv.found else 'Alvo não visível'
+            self.lbl["vision"].setText(f"{vision_status}  {fps:4.1f} fps  {pv.proc_us / 1000:.1f} ms  err={pv.err_x:+.1f}°")
+            self.camera_status.setText(f'{vision_status}  ·  {fps:.0f} imagens/s processadas')
         camera=self.last_camera
         if camera and (camera.mode or camera.status==4):
             if camera.status in (1,4,5):
@@ -1451,19 +1462,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1"); ap.add_argument("--port", type=int, default=5000)
     ap.add_argument("--serial", default=None, help="porta série (ex.: COM5) em vez de UDP")
-    ap.add_argument("--baud", type=int, default=921600)
-    ap.add_argument("--img-every", type=int, help="enviar 1 imagem a cada N frames")
     ap.add_argument("--wifi-factory", nargs='?', const='192.168.4.1',
                     help="liga ao firmware de fábrica por Wi-Fi (IP opcional)")
     ap.add_argument("--baud", type=int)
     ap.add_argument("--serial-format", choices=('tmtc', 'json'), default='tmtc',
                     help="formato USB: TMTC binário ou telemetria JSON (só leitura)")
-    ap.add_argument("--img-every", type=int, default=2, help="enviar 1 imagem a cada N frames")
+    ap.add_argument("--img-every", type=int, help="enviar 1 imagem a cada N frames")
     ap.add_argument("--auto-track", action="store_true", help="fixar alvo automaticamente após calibração")
     ap.add_argument('--webcam',action='store_true')
     ap.add_argument('--camera-index',type=int,default=0)
     ap.add_argument('--managed-session', action='store_true', help='troca de sessão gerida pelo lançador')
-    ap.add_argument('--track-keepalive', action='store_true', help='manter TRACK em firmware compatível')
+    ap.add_argument('--track-keepalive', action=argparse.BooleanOptionalAction, default=True,
+                    help='renovar TRACK após confirmação do cubo por UDP (ativo por omissão)')
     a = ap.parse_args()
     app = QtWidgets.QApplication(sys.argv)
     if a.serial:

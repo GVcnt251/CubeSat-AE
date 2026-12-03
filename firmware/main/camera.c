@@ -36,13 +36,9 @@ void camera_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    sensor_t *sensor = esp_camera_sensor_get();
-    if (sensor && sensor->id.PID == OV5640_PID && sensor->set_pll) {
-        /* Increase the sensor clock while keeping DVP close to 10 MHz. */
-        if (sensor->set_pll(sensor, 0, 33, 1, 0, 1, 1, 1, 12) != 0) {
-            ESP_LOGW(TAG, "Nao foi possivel aumentar a cadencia da OV5640");
-        }
-    }
+    /* Keep the sensor driver's default PLL. The accelerated OV5640 profile
+     * caused frame-size errors and overflows in the 2026-12-02 bench test.
+     */
     cc_det_cfg_t det_cfg;
     CORE_LOCK(); det_cfg = g_core.cfg.axis[2].det; CORE_UNLOCK();
 #ifdef CUBE_TRACK_DARK_TARGET
@@ -55,7 +51,7 @@ void camera_task(void *arg)
     for (;;) {
         camera_fb_t *fb = esp_camera_fb_get();
         if (!fb) { vTaskDelay(pdMS_TO_TICKS(5)); continue; }
-        if (fb->format != PIXFORMAT_GRAYSCALE || fb->width != CC_IMG_W || fb->height != CC_IMG_H) {
+        if (fb->format != PIXFORMAT_GRAYSCALE || fb->width != CC_IMG_W || fb->height != CC_IMG_H || fb->len != CC_IMG_N) {
             ESP_LOGE(TAG, "formato inesperado %dx%d fmt=%d", (int)fb->width, (int)fb->height, (int)fb->format);
             esp_camera_fb_return(fb);
             vTaskDelay(pdMS_TO_TICKS(100));

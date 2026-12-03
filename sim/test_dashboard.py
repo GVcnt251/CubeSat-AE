@@ -6,10 +6,12 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import Mock
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'groundstation'))
 from PyQt5 import QtWidgets
 from gs_app import MainWindow
+from gs_link import UdpLink
 import gs_protocol as P
 
 
@@ -68,6 +70,24 @@ class DashboardTests(unittest.TestCase):
         multi.saturated=36
         w.on_sim3(multi);w.tick()
         self.assertIn('SATURAÇÃO',w.saturation.text()) # Saturação real tem prioridade sobre alívio.
+
+    def test_udp_track_ack_renews_and_displays_wheels_in_rev_s(self):
+        link = Mock(spec=UdpLink, seq=42, n_rx=0, n_tx=0, connected=True)
+        link.poll.return_value = []
+        w = MainWindow(link, environment=1)
+        self.addCleanup(w.close)
+        w.fix_target()
+        self.assertFalse(w.track_lease_active)
+        state = P.State(1000, 5, 3, 0, 0, 0, 0, 0, 0, -120, 60, 0, 24, 0, -1)
+        link.poll.return_value = [('ack', (P.TC_SET_MODE, 42, 0)), ('state3', (0, 7, [state] * 3))]
+        w.tick()
+        self.assertTrue(w.track_lease_active)
+        self.assertIn('Y  -2.00 / +1.00 rev/s', w.metric_wheel.text())
+        link.poll.return_value = []
+        w.tick()
+        link.send_frame.assert_any_call(P.tc_track_keepalive)
+        w.stop_control()
+        self.assertFalse(w.track_lease_active)
 
     def test_gimbal_settings_reference_and_display_geometry(self):
         w=self.window
