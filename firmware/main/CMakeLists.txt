@@ -31,6 +31,7 @@ if(CUBE_TRACK_DIRECT)
 endif()
 if(CUBE_TRACK_LIVE)
     set(CUBE_TRACK_LIVE_AXES 4 CACHE STRING "Mask of wheel axes for live TRACK")
+    target_sources(${COMPONENT_LIB} PRIVATE track_pointing.c)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE
         CUBE_TRACK_LIVE=1 CUBE_TRACK_LIVE_AXES=${CUBE_TRACK_LIVE_AXES})
 endif()

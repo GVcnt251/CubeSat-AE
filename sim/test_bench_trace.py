@@ -44,7 +44,10 @@ class BenchTraceTests(unittest.TestCase):
 
     def test_export_labels_relative_time_and_missing_can_feedback(self):
         link = Mock()
-        link.sample.return_value = protocol.BENCH_TRACE_SAMPLE_FMT.unpack(self.sample)[3:]
+        sample = list(protocol.BENCH_TRACE_SAMPLE_FMT.unpack(self.sample)[3:])
+        sample[bench.SAMPLE_COLUMNS.index("wheel_y_rpm")] = -120
+        sample[bench.SAMPLE_COLUMNS.index("body_rate_z_rad_s")] = bench.math.tau / 20
+        link.sample.return_value = sample
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir, "trace.csv")
             bench.export_capture(link, self.info, path)
@@ -55,6 +58,8 @@ class BenchTraceTests(unittest.TestCase):
             self.assertEqual(row["keepalive_count"], "3")
             self.assertEqual(row["feedback_age_y_us"], "2000")
             self.assertEqual(row["feedback_age_z_us"], "")
+            self.assertEqual(float(row["wheel_y_rev_s"]), -2)
+            self.assertAlmostEqual(float(row["body_rate_z_rev_s"]), 0.05)
 
     def test_update_timeout_requests_idle_and_saves_capture(self):
         link = Mock()

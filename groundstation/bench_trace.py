@@ -30,6 +30,7 @@ SAMPLE_COLUMNS = (
         ("feedback_age", "us"),
     ) for axis in AXES),
 )
+SPEED_COLUMNS = tuple(name for name in SAMPLE_COLUMNS if name.endswith(("_rad_s", "_rpm")))
 
 
 class BenchError(Exception):
@@ -112,14 +113,18 @@ def export_capture(link, info, path):
             if sample[2] == MISSING_TIME:
                 sample[2] = ""
             sample[-3:] = ["" if age == MISSING_TIME else age for age in sample[-3:]]
+            fields = dict(zip(SAMPLE_COLUMNS, sample))
+            rev_s = [fields[name] / (60.0 if name.endswith("_rpm") else math.tau)
+                     for name in SPEED_COLUMNS]
             rows.append((info.capture_id, kind, axis, name, info.reason, info.stop_us,
-                         elapsed_us - info.stop_us, info.max_keepalive_gap_us, *sample))
+                         elapsed_us - info.stop_us, info.max_keepalive_gap_us, *sample, *rev_s))
 
     with path.open("x", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(("capture_id", "kind", "selected_axis", "stream", "stop_reason",
                          "stop_elapsed_us", "relative_to_stop_us", "max_keepalive_gap_us",
-                         *SAMPLE_COLUMNS))
+                         *SAMPLE_COLUMNS, *(name.removesuffix("_rad_s").removesuffix("_rpm") + "_rev_s"
+                                            for name in SPEED_COLUMNS)))
         writer.writerows(rows)
 
     print(f"{path} | {len(rows)} amostras | paragem {info.reason}")
@@ -186,8 +191,8 @@ def main():
     if args.csv.exists() or not args.csv.parent.is_dir():
         parser.error("Indica um CSV novo numa pasta existente")
     if args.command == "ramp":
-        if not math.isfinite(args.rpm) or not 0 < abs(args.rpm) <= 6000:
-            parser.error("--rpm tem de ser diferente de zero e ter módulo até 6000 rpm")
+        if not math.isfinite(args.rpm) or not 0 < abs(args.rpm) <= 3000:
+            parser.error("--rpm tem de ser diferente de zero e ter módulo até 3000 rpm")
         if not 0.5 <= args.ramp_seconds <= 2.0:
             parser.error("--ramp-seconds tem de estar entre 0,5 e 2 s")
 

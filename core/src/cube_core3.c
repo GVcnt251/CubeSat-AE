@@ -81,7 +81,7 @@ static void advance(float q[4], const float w[3], float dt) {
   mul(q, d, q);
   normalize(q);
 }
-static void rot_error(const float q[4], const float desired[4], float e[3]) {
+void cc3_rotation_error(const float q[4], const float desired[4], float e[3]) {
   float inv[4], d[4];
   conjugate(q, inv);
   mul(inv, desired, d);
@@ -702,7 +702,7 @@ cc_imu_status_t cc3_step_with_imu(cc3_t *c, uint64_t now, const cc3_meas_t *m,
     float desired[4], ref[3];
     cc_trk_t previous = c->trk;
     desired_attitude(c, now, desired);
-    rot_error(c->q, desired, c->err);
+    cc3_rotation_error(c->q, desired, c->err);
     if (c->mode == CC_MODE_RATE)
       memset(c->err, 0, sizeof(c->err));
     for (int i = 0; i < 3; i++)

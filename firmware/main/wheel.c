@@ -106,24 +106,18 @@ typedef struct {
     uint64_t last_reply_us;
     bool have_reply;
     bool motor_fault;
-#ifdef CUBE_TRACK_LIVE
-    float track_feedforward_nm;
-    uint64_t track_last_feedback;
-#endif
 } wheel_runtime_t;
 
-static wheel_runtime_t s_wheels[WHEEL_AXIS_COUNT];
-static bool s_can_ok;
 #ifdef CUBE_TRACK_LIVE
-static bool s_track_search_active;
-static float s_track_search_torque[WHEEL_AXIS_COUNT];
-
-void wheel_track_search_torque(const float torque_nm[WHEEL_AXIS_COUNT])
+static float s_track_ff_nm[3];
+void wheel_track_feedforward(const float torque_nm[3])
 {
-    s_track_search_active = torque_nm != NULL;
-    if (torque_nm) memcpy(s_track_search_torque, torque_nm, sizeof(s_track_search_torque));
+    if (torque_nm) memcpy(s_track_ff_nm, torque_nm, sizeof s_track_ff_nm);
+    else memset(s_track_ff_nm, 0, sizeof s_track_ff_nm);
 }
 #endif
+static wheel_runtime_t s_wheels[WHEEL_AXIS_COUNT];
+static bool s_can_ok;
 #ifdef CUBE_WHEEL_MANUAL
 static unsigned s_manual_wheel_axis = WHEEL_AXIS_COUNT;
 static float s_manual_wheel_torque;
@@ -418,7 +412,11 @@ static size_t pack_limited_position(uint8_t *data, float position, float velocit
     cc_write_le_float(data + 26, max_torque);
     data[30] = 0x0f;
     data[31] = 0x27;
+#if defined(CUBE_TRACK_LIVE) && !defined(CUBE_GIMBAL_TEST)
+    cc_write_le_float(data + 32, 0.05f);
+#else
     cc_write_le_float(data + 32, 0.12f);
+#endif
     cc_write_le_float(data + 36, velocity_limit);
     cc_write_le_float(data + 40, accel_limit);
     data[44] = 0x0d;
@@ -449,11 +447,9 @@ static void wheel_send(
 #endif
     if (enabled_axis && command) {
         const float velocity = s_sign[axis] * command->wheel_cmd_rps / TWO_PI;
-        const float limit = TRACK_WHEEL_LIMIT_RAD_S / TWO_PI;
+        const float limit = TRACK_WHEEL_LIMIT_REV_S;
         if (command->enable && wheel->state.valid && isfinite(velocity)) {
             const float target = fminf(limit, fmaxf(-limit, velocity));
-            const float actual = s_sign[axis] * wheel->state.vel_rps / TWO_PI;
-            const uint64_t sample = wheel->state.feedback_us;
 #ifdef CUBE_WHEEL_MANUAL
             if (axis == s_manual_wheel_axis) {
                 const bool torque_mode = isfinite(s_manual_wheel_torque);
@@ -488,37 +484,16 @@ static void wheel_send(
                                                s_sign[axis] * s_gimbal_torque_nm, 0.75f, 0.7f, accel_limit);
             } else
 #endif
-            if (s_track_search_active) {
-                const float torque = s_sign[axis] * s_track_search_torque[axis];
-                const float driving_speed = copysignf(1.0f, torque) * actual;
-                const float scale = fminf(1.0f, fmaxf(0.0f, (limit - driving_speed) / (0.25f * limit)));
-                wheel->track_feedforward_nm = 0.0f;
-                wheel->track_last_feedback = 0;
-                length = pack_limited_position(buffer, NAN, 0.0f, command->torque_max_nm,
-                                               limit, torque * scale, 0.0f, 0.0f, -1.0f);
-            } else {
-                const bool near_target = target != 0.0f && actual / target > 0.65f;
-                if (near_target || target * wheel->track_feedforward_nm <= 0.0f)
-                    wheel->track_feedforward_nm = 0.0f;
-                if (!near_target && wheel->track_last_feedback && sample > wheel->track_last_feedback) {
-                    const float dt = fminf(0.03f, (sample - wheel->track_last_feedback) * 1e-6f);
-                    const float correction = 0.15f * (target - actual) * dt;
-                    wheel->track_feedforward_nm = fminf(0.009f, fmaxf(-0.009f,
-                        wheel->track_feedforward_nm + correction));
-                }
-                wheel->track_last_feedback = sample;
-                /* Negative acceleration limit gives a velocity step on moteus. */
+            {
+                /* Follow the moteus velocity trajectory from the current position. */
                 length = pack_limited_position(buffer, NAN, target, command->torque_max_nm, limit,
-                                               wheel->track_feedforward_nm, 0.0f, 0.35f, -1.0f);
+                                               s_sign[axis] * s_track_ff_nm[axis], 1.0f, 1.0f,
+                                               command->accel_limit_rps2 / TWO_PI);
             }
         } else {
-            wheel->track_feedforward_nm = 0.0f;
-            wheel->track_last_feedback = 0;
             length = moteus_pack_stop(buffer, 1);
         }
     } else {
-        wheel->track_feedforward_nm = 0.0f;
-        wheel->track_last_feedback = 0;
         length = moteus_pack_query(buffer);
     }
 #elif defined(CUBE_TRACK_PROBE)
