@@ -11,5 +11,7 @@
       "--background-index",
       "--query-driver=**",
       "--compile-commands-dir=c:\\Users\\gusta\\Desktop\\cube-project\\firmware\\build"
-    ]
+    ],
+    "idf.flashType": "UART",
+    "idf.port": "COM8"
 }

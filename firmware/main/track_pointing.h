@@ -4,6 +4,11 @@
 #include "cube_core3.h"
 
 typedef struct {
+    uint64_t yaw_pulse_end_us;
+    unsigned scan_yaw_axis;
+    bool unloading_yaw;
+    float saturated_s;
+    float unload_reverse_rad;
     float speed_rev_s[WHEEL_AXIS_COUNT];
     float feedforward_nm[3];
     float stalled_s[3];
@@ -14,8 +19,12 @@ typedef struct {
     uint64_t start_us;
 } track_scan_t;
 
+void track_yaw_start_pulse(track_drive_t *drive, uint64_t now);
+void track_yaw_pulse_step(track_drive_t *drive, uint64_t now, bool searching,
+                          const track_scan_t *scan, const float gyro[3], unsigned axis_mask);
+
 void track_scan_start(track_scan_t *scan, const float q[4], uint64_t now);
-void track_scan_rate(track_scan_t *scan, const float q[4], uint64_t now, const float wheel_rev_s[3], const float gyro[3], float body_rate[3]);
+void track_scan_rate(track_scan_t *scan, const float q[4], uint64_t now, float body_rate[3]);
 void track_ray_error(const float q[4], const float target_world[3], const float aim[3], float error[3]);
 void track_drive_start(track_drive_t *drive, const wheel_state_t wheels[WHEEL_AXIS_COUNT]);
 float track_pointing_rate(float error_rad);

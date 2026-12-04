@@ -13,12 +13,12 @@ enum {
 #ifdef CUBE_TRACK_LIVE
 void wheel_track_feedforward(const float torque_nm[3]);
 #define TRACK_RAD_PER_REV 6.28318530718f
-#define TRACK_COMMAND_REV_S 8.0f
-#define TRACK_WHEEL_LIMIT_REV_S 50.0f
-#define TRACK_WHEEL_CUTOFF_REV_S (3500.0f / 60.0f)
-#define TRACK_WHEEL_ACCEL_REV_S2 4.0f
-#define TRACK_WHEEL_TORQUE_NM 0.045f
-#define BENCH_WHEEL_MAX_TORQUE_NM 0.40f
+#define TRACK_COMMAND_REV_S 50.0f
+#define TRACK_WHEEL_LIMIT_REV_S 100.0f
+#define TRACK_WHEEL_CUTOFF_REV_S (7000.f / 60.0f)
+#define TRACK_WHEEL_ACCEL_REV_S2 25.0f
+#define TRACK_WHEEL_TORQUE_NM 0.245f
+#define BENCH_WHEEL_MAX_TORQUE_NM 1.40f
 #define TRACK_BODY_CUTOFF_REV_S 0.05f
 #define BENCH_BODY_RATE_CUTOFF_RAD_S 0.15f /* Manual and dedicated gimbal tests. */
 #endif
