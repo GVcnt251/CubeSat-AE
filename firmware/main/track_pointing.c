@@ -5,12 +5,39 @@
 #define BODY_RATE_REFERENCE_RAD_S 0.060f
 #define CENTERED_ERROR_RAD 0.006f
 #define QUIET_RATE_RAD_S 0.003f
-#define RATE_GAIN_REV_S2_PER_RAD_S 40.0f
+#define RATE_GAIN_REV_S2_PER_RAD_S 80.0f
 #define TRACK_BAND_REV_S 0.5f
 #define TRACK_BREAKAWAY_MAX_NM 0.060f
-#define TRACK_BREAKAWAY_RAMP_S 4.0f
-#define TRACK_SCAN_RATE_RAD_S 0.060f
-#define TRACK_SCAN_RAMP_US 750000u
+#define TRACK_BREAKAWAY_RAMP_S 1.0f
+#define TRACK_SCAN_RATE_RAD_S 0.180f
+#define TRACK_SCAN_RAMP_US 250000u
+#define TRACK_SCAN_WHEEL_REV_S 75.0f
+#define TRACK_UNLOAD_ACCEL_REV_S2 0.6f
+#define TRACK_UNLOAD_MAX_ACCEL_REV_S2 3.0f
+#define TRACK_UNLOAD_TARGET_REV_S 16.0f
+#define TRACK_UNLOAD_REVERSE_RAD 0.015f
+
+
+void track_yaw_start_pulse(track_drive_t *drive, uint64_t now)
+{
+    drive->yaw_pulse_end_us = now + 20000u;
+}
+
+void track_yaw_pulse_step(track_drive_t *drive, uint64_t now, bool searching,
+                          const track_scan_t *scan, const float gyro[3], unsigned axis_mask)
+{
+    if (!drive->yaw_pulse_end_us) return;
+    const float rate = hypotf(gyro[0], hypotf(gyro[1], gyro[2]));
+    if (!searching || now >= drive->yaw_pulse_end_us || !(rate < 0.015f)) {
+        drive->yaw_pulse_end_us = 0;
+        return;
+    }
+    /* A wheel impulse opposite the vertical gives the body a yaw impulse.
+     * The wheel API applies the individual motor signs on transmission. */
+    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
+        if (axis_mask & (1u << i))
+            drive->feedforward_nm[i] = -0.018f * scan->direction * scan->down_at_start[i];
+}
 
 static void body_down(const float q[4], float down[3])
 {
@@ -27,23 +54,17 @@ void track_scan_start(track_scan_t *scan, const float q[4], uint64_t now)
 }
 
 void track_scan_rate(track_scan_t *scan, const float q[4], uint64_t now,
-                     const float wheel_rev_s[3], const float gyro[3], float body_rate[3])
+                     float body_rate[3])
 {
     float down[3];
     body_down(q, down);
-    /* Reverse before the wheel contributing most to yaw runs out of headroom. */
-    unsigned main = 0;
-    for (unsigned i = 1; i < 3; ++i)
-        if (fabsf(down[i]) > fabsf(down[main])) main = i;
-    const float yaw_rate = down[0]*gyro[0] + down[1]*gyro[1] + down[2]*gyro[2];
-    if (scan->direction * yaw_rate < 0.25f * TRACK_SCAN_RATE_RAD_S &&
-        scan->direction * copysignf(1.0f, down[main]) * wheel_rev_s[main] < -7.0f)
-        scan->direction = -scan->direction;
     const float ramp = fminf(1.0f, (now - scan->start_us) / (float)TRACK_SCAN_RAMP_US);
     for (unsigned i = 0; i < 3; ++i) {
         unsigned j = (i + 1) % 3, k = (i + 2) % 3;
         float tilt = scan->down_at_start[j] * down[k] - scan->down_at_start[k] * down[j];
-        body_rate[i] = ramp * (scan->direction * TRACK_SCAN_RATE_RAD_S * down[i] + 0.8f * tilt);
+        const float tilt_rate = fmaxf(-BODY_RATE_REFERENCE_RAD_S,
+                                      fminf(BODY_RATE_REFERENCE_RAD_S, 0.8f * tilt));
+        body_rate[i] = ramp * (scan->direction * TRACK_SCAN_RATE_RAD_S * down[i] + tilt_rate);
     }
 }
 
@@ -74,7 +95,7 @@ static float clamp(float value, float limit)
 
 void track_drive_start(track_drive_t *drive, const wheel_state_t wheels[3])
 {
-    *drive = (track_drive_t){0};
+    *drive = (track_drive_t){.scan_yaw_axis = WHEEL_AXIS_COUNT};
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
         drive->speed_rev_s[i] = wheels[i].vel_rps / TRACK_RAD_PER_REV;
 }
@@ -145,25 +166,83 @@ void track_drive_step(track_drive_t *drive, unsigned axis_mask, unsigned correct
 {
     *out = (cc3_out_t){0};
     dt = fminf(0.025f, fmaxf(dt, 0.0f));
+    if (!searching) {
+        drive->unloading_yaw = false;
+        drive->saturated_s = 0;
+    }
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
         if (!(axis_mask & (1u << i))) continue;
         drive->feedforward_nm[i] = 0.0f;
         const float command = drive->speed_rev_s[i];
+        const float limit = searching && i == drive->scan_yaw_axis ?
+                            TRACK_SCAN_WHEEL_REV_S : TRACK_COMMAND_REV_S;
         const float measured = wheels[i].vel_rps / TRACK_RAD_PER_REV;
         if (!(correction_mask & (1u << i))) continue;
         const float demand = requested_rad_s[i];
+        if (searching && i == drive->scan_yaw_axis) {
+            const float forward_rate = copysignf(1.0f, demand) * body_rad_s[i];
+            const bool at_limit = fabsf(demand) > 0.025f && command * demand < 0 &&
+                fabsf(command) >= limit - 0.05f && fabsf(measured - command) < TRACK_BAND_REV_S;
+            if (!drive->unloading_yaw) {
+                drive->saturated_s = at_limit && fabsf(forward_rate) < 0.02f ?
+                                     drive->saturated_s + dt : 0;
+                drive->unloading_yaw = drive->saturated_s >= 0.5f;
+                drive->unload_reverse_rad = 0.0f;
+            }
+            if (drive->unloading_yaw) {
+                /* End unloading on actual backward displacement, ignoring a
+                 * single noisy gyro sample or forward progress during coast. */
+                drive->unload_reverse_rad = fmaxf(0.0f, drive->unload_reverse_rad - forward_rate * dt);
+                if ((fabsf(command) <= TRACK_UNLOAD_TARGET_REV_S &&
+                     fabsf(measured) <= TRACK_UNLOAD_TARGET_REV_S + TRACK_BAND_REV_S) ||
+                    drive->unload_reverse_rad >= TRACK_UNLOAD_REVERSE_RAD || fabsf(demand) <= 0.025f) {
+                    drive->unloading_yaw = false;
+                    drive->saturated_s = 0;
+                } else {
+                    /* Use the stationary gimbal's friction while returning wheel
+                     * momentum slowly. Resume yaw control if the body moves. */
+                    const float slip_fraction = drive->unload_reverse_rad / TRACK_UNLOAD_REVERSE_RAD;
+                    const float unload_accel = TRACK_UNLOAD_MAX_ACCEL_REV_S2 -
+                        slip_fraction * (TRACK_UNLOAD_MAX_ACCEL_REV_S2 - TRACK_UNLOAD_ACCEL_REV_S2);
+                    const float amount = fminf(unload_accel * dt,
+                                               fmaxf(0.0f, fabsf(command) - TRACK_UNLOAD_TARGET_REV_S));
+                    const float step = -copysignf(amount, command);
+                    drive->speed_rev_s[i] = command + wheel_step(command, measured, step);
+                    drive->stalled_s[i] = 0;
+                    out->axis[i] = (cc_out_t){
+                        .enable = 1,
+                        .wheel_cmd_rps = drive->speed_rev_s[i] * TRACK_RAD_PER_REV,
+                        .accel_limit_rps2 = unload_accel * TRACK_RAD_PER_REV,
+                        .torque_max_nm = TRACK_WHEEL_TORQUE_NM,
+                    };
+                    continue;
+                }
+            }
+        }
         const bool stalled = searching && fabsf(demand) > 0.025f &&
             copysignf(1.0f, demand) * body_rad_s[i] < 0.25f * fabsf(demand);
-        drive->stalled_s[i] = stalled ? fminf(TRACK_BREAKAWAY_RAMP_S, drive->stalled_s[i] + dt) : 0.0f;
+        if (stalled)
+            drive->stalled_s[i] = fminf(TRACK_BREAKAWAY_RAMP_S, drive->stalled_s[i] + dt);
+        else if (searching)
+            drive->stalled_s[i] = fmaxf(0.0f, drive->stalled_s[i] - dt);
+        else
+            drive->stalled_s[i] = 0.0f;
         const float ramp_fraction = drive->stalled_s[i] / TRACK_BREAKAWAY_RAMP_S;
         const float boost = 1.0f + ramp_fraction;
-        const float error = body_rad_s[i] - clamp(requested_rad_s[i], BODY_RATE_REFERENCE_RAD_S);
-        const float accel = clamp(boost * RATE_GAIN_REV_S2_PER_RAD_S * error, TRACK_WHEEL_ACCEL_REV_S2);
+        const float rate_limit = searching ? TRACK_SCAN_RATE_RAD_S : BODY_RATE_REFERENCE_RAD_S;
+        const float error = body_rad_s[i] - clamp(demand, rate_limit);
+        const bool yaw_spin_up = searching && i == drive->scan_yaw_axis &&
+                                 error * demand < 0.0f && command * error >= 0.0f;
+        const float accel_limit = TRACK_WHEEL_ACCEL_REV_S2 * (yaw_spin_up ? 3.0f : 1.0f);
+        const float accel = clamp(boost * RATE_GAIN_REV_S2_PER_RAD_S * error, accel_limit);
         if (fabsf(error) > QUIET_RATE_RAD_S) {
-            drive->speed_rev_s[i] = clamp(command + wheel_step(command, measured, accel * dt), TRACK_COMMAND_REV_S);
+            /* On acquisition, allow an existing high speed to come down under
+             * rate feedback without an abrupt step back to the pointing limit. */
+            drive->speed_rev_s[i] = clamp(command + wheel_step(command, measured, accel * dt),
+                                          fmaxf(limit, fabsf(command)));
             /* Apply bounded breakaway torque only while the encoder tracks the ramp.
              * Fade it out before reaching the command limit. */
-            float margin = fminf(1.0f, TRACK_COMMAND_REV_S - fabsf(measured));
+            float margin = fminf(1.0f, limit - fabsf(measured));
             if (margin > 0 && fabsf(command - measured) < TRACK_BAND_REV_S)
                 drive->feedforward_nm[i] = copysignf(TRACK_BREAKAWAY_MAX_NM *
                     ramp_fraction * margin, error);
@@ -171,7 +250,7 @@ void track_drive_step(track_drive_t *drive, unsigned axis_mask, unsigned correct
         out->axis[i] = (cc_out_t){
             .enable = 1,
             .wheel_cmd_rps = drive->speed_rev_s[i] * TRACK_RAD_PER_REV,
-            .accel_limit_rps2 = TRACK_WHEEL_ACCEL_REV_S2 * TRACK_RAD_PER_REV,
+            .accel_limit_rps2 = accel_limit * TRACK_RAD_PER_REV,
             .torque_max_nm = TRACK_WHEEL_TORQUE_NM +
                 ramp_fraction * (BENCH_WHEEL_MAX_TORQUE_NM - TRACK_WHEEL_TORQUE_NM),
         };

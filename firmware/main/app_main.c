@@ -49,6 +49,12 @@ static uint64_t s_live_drive_us;
 static track_drive_t s_live_drive;
 static const char *s_live_stop_reason = "";
 static track_scan_t s_track_scan;
+enum yaw_phase { YAW_CHARGE, YAW_RELEASE, YAW_GUIDE };
+static struct {
+    enum yaw_phase phase;
+    uint64_t since_us, settled_us;
+    float travel_rad;
+} s_yaw_cycle;
 #ifdef CUBE_WHEEL_MANUAL
 bool track_live_busy(void)
 {
@@ -186,6 +192,7 @@ static void track_live_drive(uint64_t now, bool searching, const float requested
     s_live_drive_us = now;
     track_drive_step(&s_live_drive, CUBE_TRACK_LIVE_AXES, CUBE_TRACK_LIVE_AXES, searching, requested_rate,
                      g_core.rate, wheels, dt, out);
+    track_yaw_pulse_step(&s_live_drive, now, searching, &s_track_scan, g_core.rate, CUBE_TRACK_LIVE_AXES);
     wheel_track_feedforward(s_live_drive.feedforward_nm);
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
         g_core.tlm.axis[i].wheel_cmd_rps = out->axis[i].wheel_cmd_rps;
@@ -195,16 +202,85 @@ static void track_live_drive(uint64_t now, bool searching, const float requested
     }
 }
 
-static void track_live_scan(uint64_t now, const wheel_state_t wheels[WHEEL_AXIS_COUNT], cc3_out_t *out)
+static const char *track_live_scan(uint64_t now, const wheel_state_t wheels[WHEEL_AXIS_COUNT], cc3_out_t *out)
 {
     float body_rate[3];
-    float measured_rev_s[WHEEL_AXIS_COUNT];
-    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
-        measured_rev_s[i] = wheels[i].vel_rps / TRACK_RAD_PER_REV;
-    track_scan_rate(&s_track_scan, g_core.q, now, measured_rev_s, g_core.rate, body_rate);
+    unsigned yaw_axis = 0;
+    for (unsigned i = 1; i < WHEEL_AXIS_COUNT; ++i)
+        if (fabsf(s_track_scan.down_at_start[i]) > fabsf(s_track_scan.down_at_start[yaw_axis]))
+            yaw_axis = i;
+    if (!(CUBE_TRACK_LIVE_AXES & (1u << yaw_axis))) return "yaw_axis";
+    const float dt = fminf(0.025f, (now - s_live_drive_us) * 1.0e-6f);
+    const float vertical[3] = {0, 0, 1};
+    const float inv[4] = {g_core.q[0], -g_core.q[1], -g_core.q[2], -g_core.q[3]};
+    float down[3];
+    cc3_rotate(inv, vertical, down);
+    float yaw_rate = 0;
+    for (unsigned i = 0; i < 3; ++i) yaw_rate += down[i] * g_core.rate[i];
+    s_yaw_cycle.travel_rad += yaw_rate * dt;
+    const float measured = wheels[yaw_axis].vel_rps / TRACK_RAD_PER_REV;
+    const float plateau = copysignf(8.0f, s_track_scan.down_at_start[yaw_axis]);
+    float previous_speed[WHEEL_AXIS_COUNT];
+    memcpy(previous_speed, s_live_drive.speed_rev_s, sizeof previous_speed);
+    if (s_yaw_cycle.phase == YAW_CHARGE) {
+        bool settled = fabsf(yaw_rate) < 0.035f;
+        for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
+            if (!(CUBE_TRACK_LIVE_AXES & (1u << i))) continue;
+            const float target = i == yaw_axis ? plateau : 1.0f;
+            settled = settled && fabsf(wheels[i].vel_rps / TRACK_RAD_PER_REV - target) < 0.35f;
+        }
+        if (!settled)
+            s_yaw_cycle.settled_us = 0;
+        else if (!s_yaw_cycle.settled_us) s_yaw_cycle.settled_us = now;
+        if (s_yaw_cycle.settled_us && now - s_yaw_cycle.settled_us >= 200000) {
+            s_yaw_cycle.phase = YAW_RELEASE;
+            s_yaw_cycle.since_us = now;
+            s_yaw_cycle.settled_us = 0;
+        } else if (now - s_yaw_cycle.since_us > 20000000) return "yaw_plateau";
+    } else if (s_yaw_cycle.phase == YAW_RELEASE) {
+        if (fabsf(yaw_rate) >= 0.045f || fabsf(measured) < 0.5f ||
+            now - s_yaw_cycle.since_us >= 400000) {
+            s_yaw_cycle.phase = YAW_GUIDE;
+            s_yaw_cycle.since_us = now;
+            s_live_drive.speed_rev_s[yaw_axis] = measured;
+        }
+    } else {
+        if (fabsf(yaw_rate) >= 0.02f) s_yaw_cycle.settled_us = 0;
+        else if (!s_yaw_cycle.settled_us) s_yaw_cycle.settled_us = now;
+        if (s_yaw_cycle.settled_us && now - s_yaw_cycle.settled_us >= 500000) {
+            if (s_yaw_cycle.travel_rad < 0.0174533f) return "yaw_no_progress";
+            s_yaw_cycle.phase = YAW_CHARGE;
+            s_yaw_cycle.since_us = now;
+            s_yaw_cycle.settled_us = 0;
+            s_yaw_cycle.travel_rad = 0;
+        }
+    }
+    /* Keep ordinary rate feedback for tilt and guided yaw. The charge/release
+     * cycle handles wheel momentum in SEARCH. */
+    s_live_drive.scan_yaw_axis = WHEEL_AXIS_COUNT;
+    track_scan_rate(&s_track_scan, g_core.q, now, body_rate);
     g_core.trk = CC_TRK_SEARCH;
     for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) g_core.tlm.axis[i].trk = CC_TRK_SEARCH;
-    track_live_drive(now, true, body_rate, wheels, out);
+    if (s_yaw_cycle.phase != YAW_GUIDE) body_rate[yaw_axis] = g_core.rate[yaw_axis];
+    track_live_drive(now, false, body_rate, wheels, out);
+    for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
+        if (!(CUBE_TRACK_LIVE_AXES & (1u << i)) || s_yaw_cycle.phase == YAW_GUIDE ||
+            (s_yaw_cycle.phase == YAW_RELEASE && i != yaw_axis)) continue;
+        cc_out_t command = {0};
+        if (s_yaw_cycle.phase == YAW_CHARGE) {
+            const float step = dt * 2.0f;
+            const float target = i == yaw_axis ? plateau : 1.0f;
+            const float speed = previous_speed[i] + fmaxf(-step, fminf(step, target - previous_speed[i]));
+            s_live_drive.speed_rev_s[i] = speed;
+            command = (cc_out_t){.enable = 1, .wheel_cmd_rps = speed * TRACK_RAD_PER_REV,
+                .accel_limit_rps2 = 2.0f * TRACK_RAD_PER_REV, .torque_max_nm = TRACK_WHEEL_TORQUE_NM};
+        } else {
+            s_live_drive.speed_rev_s[yaw_axis] = measured;
+        }
+        out->axis[i] = command;
+        g_core.tlm.axis[i].wheel_cmd_rps = command.wheel_cmd_rps;
+    }
+    return NULL;
 }
 
 static void track_live_reset_encoder(void)
@@ -334,6 +410,8 @@ bool track_live_request(void)
     s_live_lease_until = now + 450000;
     s_live_started = false;
     s_recovery = (track_recovery_t){0};
+    memset(&s_yaw_cycle, 0, sizeof s_yaw_cycle);
+    s_yaw_cycle.since_us = now;
     s_live_stop_reason = "";
     s_live_drive_us = now;
     track_scan_start(&s_track_scan, g_core.q, now);
@@ -526,11 +604,20 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
             if (action == TRACK_RATE_FAULT) {
                 reason = "body_rate";
             } else if (action == TRACK_SCAN) {
+                if (previous == TRACK_DAMP) {
+                    s_yaw_cycle.phase = YAW_GUIDE;
+                    s_yaw_cycle.settled_us = 0;
+                } else if (previous != TRACK_SCAN) {
+                    memset(&s_yaw_cycle, 0, sizeof s_yaw_cycle);
+                    s_yaw_cycle.since_us = now;
+                }
                 if (previous == TRACK_DAMP) s_track_scan.start_us = now;
                 else if (previous != TRACK_SCAN) track_scan_start(&s_track_scan, g_core.q, now);
-                track_live_scan(now, wheels, out);
-                s_live_started = true;
-                return true;
+                reason = track_live_scan(now, wheels, out);
+                if (!reason) {
+                    s_live_started = true;
+                    return true;
+                }
             } else if (action != TRACK_POINT) {
                 if (action == TRACK_HOLD)
                     cc3_rotation_error(g_core.q, s_recovery.hold_q, optical_error);

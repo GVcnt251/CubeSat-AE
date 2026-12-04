@@ -35,6 +35,7 @@ static trace_ring_t fast, slow;
 static uint8_t state, capture_kind, capture_axis;
 static uint32_t capture_id, keepalive_count, keepalive_gap_us, max_keepalive_gap_us;
 static uint64_t start_us, stop_us, last_keepalive_us, next_slow_us;
+static uint64_t slow_period_us;
 static const char *stop_reason;
 static float feedforward_nm[WHEEL_AXIS_COUNT];
 
@@ -50,6 +51,7 @@ void bench_trace_start(uint64_t now, uint8_t kind, uint8_t axis)
     capture_kind = kind;
     capture_axis = axis;
     start_us = next_slow_us = now;
+    slow_period_us = TRACE_SLOW_PERIOD_US;
     stop_us = last_keepalive_us = 0;
     keepalive_count = keepalive_gap_us = max_keepalive_gap_us = 0;
     stop_reason = "";
@@ -126,8 +128,17 @@ void bench_trace_record(uint64_t now, const cc3_t *core, cc_imu_status_t imu_sta
 
     append_sample(&fast, &sample);
     if (now >= next_slow_us) {
+        if (capture_kind == BENCH_TRACE_TRACK && slow.count == TRACE_CAPACITY) {
+            /* Preserve startup at full overview resolution, then thin the
+             * remainder in place. The independent stop ring stays dense. */
+            unsigned write = 16;
+            for (unsigned read = 16; read < TRACE_CAPACITY; read += 2)
+                slow.samples[write++] = slow.samples[read];
+            slow.count = slow.next = write;
+            slow_period_us *= 2;
+        }
         append_sample(&slow, &sample);
-        next_slow_us = now + TRACE_SLOW_PERIOD_US;
+        next_slow_us = now + slow_period_us;
     }
 
     if (state == TRACE_STOPPING && now - stop_us >= TRACE_POST_STOP_US) state = TRACE_READY;
