@@ -52,6 +52,9 @@ void cc_det_cfg_default(cc_det_cfg_t *cfg);
 /* Devolve out->found = 1 se houver um blob com a forma e contraste esperados. */
 void cc_detect(const cc_det_cfg_t *cfg, cc_det_ws_t *ws, const uint8_t *img, cc_det_t *out);
 
+/* Entrada 160x120; coordenadas e area devolvidas na escala 320x240. */
+void cc_detect_half(const cc_det_cfg_t *cfg, cc_det_ws_t *ws, const uint8_t *img, cc_det_t *out);
+
 #ifdef __cplusplus
 }
 #endif

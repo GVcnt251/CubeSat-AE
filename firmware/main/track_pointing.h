@@ -3,6 +3,33 @@
 #include "wheel.h"
 #include "cube_core3.h"
 
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+typedef struct {
+    uint64_t end_us, next_us, band_since_us, hold_started_us, speed_latched_us;
+    float torque_nm;
+    int band_direction;
+    bool holding;
+    float locked_speed_rps;
+} track_horizontal_pulse_t;
+
+typedef struct {
+    uint64_t missing_since_us, last_step_us, plateau_since_us, peak_since_us;
+    float speed_reference_rad_s;
+    bool stepping_to_zero;
+} track_optical_scan_t;
+
+#define TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S 50.0f  /* 3000 rpm */
+#define TRACK_POINT_HOLD_RAD (TRACK_RAD_PER_REV / 360.0f)  /* 1 degree */
+bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool target_visible,
+                             bool can_move, float yaw_rate_rad_s, float wheel_speed_rad_s,
+                             cc_out_t *wheel, bool *hold_speed);
+bool track_horizontal_hold_speed(track_horizontal_pulse_t *pulse, uint64_t now, bool hold_requested,
+                                 const wheel_state_t *wheel, cc_out_t *out);
+float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
+                             uint64_t observation_us, float error, float body_rate,
+                             float min_torque_nm, float max_torque_nm);
+#endif
+
 typedef struct {
     uint64_t yaw_pulse_end_us;
     unsigned scan_yaw_axis;

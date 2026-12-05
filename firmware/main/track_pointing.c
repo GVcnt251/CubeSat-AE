@@ -17,6 +17,182 @@
 #define TRACK_UNLOAD_TARGET_REV_S 16.0f
 #define TRACK_UNLOAD_REVERSE_RAD 0.015f
 
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+#define POINT_HOLD_ENTER_RAD 0.05236f  /* 3 degrees */
+#define POINT_HOLD_EXIT_RAD  0.08727f  /* 5 degrees */
+#define POINT_HOLD_KD_NM_PER_RAD_S 1.0f
+#define POINT_HOLD_MAX_NM 0.018f
+#define POINT_BOOST_MIN_RAD (2.0f * TRACK_RAD_PER_REV / 360.0f)
+#define POINT_SPEED_HOLD_COAST_US 40000u
+#define POINT_SPEED_HOLD_RAMP_US 250000.0f
+#define POINT_SPEED_HOLD_MIN_NM 0.002f
+#define POINT_SPEED_HOLD_MAX_NM 0.018f
+#define POINT_BOOST_MAX_RAD (4.0f * TRACK_RAD_PER_REV / 360.0f)
+#define POINT_BOOST_DWELL_US 3000000u
+#define POINT_PULSE_MIN_PAUSE_US 120000u
+#define POINT_PULSE_EXTRA_PAUSE_US 80000u
+#define OPTICAL_SCAN_DELAY_US 600000u
+#define OPTICAL_SCAN_PLATEAU_US 350000u
+#define OPTICAL_SCAN_PEAK_SETTLE_US 2000000u
+#define OPTICAL_SCAN_RPM_TO_RAD_S (TRACK_RAD_PER_REV / 60.0f)
+#define OPTICAL_SCAN_PEAK_RAD_S (600.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
+#define OPTICAL_SCAN_PEAK_TOL_RAD_S (25.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
+#define OPTICAL_SCAN_SPEED_TOL_RAD_S (10.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
+#define OPTICAL_SCAN_SPEED_LEAD_RAD_S (75.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
+#define OPTICAL_SCAN_SPIN_UP_RPM_S 75.0f
+#define OPTICAL_SCAN_SPIN_UP_NM 0.030f
+#define OPTICAL_SCAN_SPIN_DOWN_NM 0.054f
+#define OPTICAL_SCAN_YAW_PAUSE_RAD_S 0.120f
+
+bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool target_visible,
+                             bool can_move, float yaw_rate_rad_s, float wheel_speed_rad_s,
+                             cc_out_t *wheel, bool *hold_speed)
+{
+    *hold_speed = false;
+    if (target_visible) {
+        *scan = (track_optical_scan_t){0};
+        return false;
+    }
+    if (!scan->missing_since_us) {
+        scan->missing_since_us = now;
+        scan->last_step_us = now;
+    }
+
+    const float dt = fminf(0.025f, (now - scan->last_step_us) * 1.0e-6f);
+    scan->last_step_us = now;
+    if (!can_move || !isfinite(yaw_rate_rad_s) || !isfinite(wheel_speed_rad_s) ||
+        now - scan->missing_since_us < OPTICAL_SCAN_DELAY_US) {
+        scan->plateau_since_us = 0;
+        scan->peak_since_us = 0;
+        scan->speed_reference_rad_s = wheel_speed_rad_s;
+        return false;
+    }
+    *wheel = (cc_out_t){.enable = 1, .torque_max_nm = POINT_SPEED_HOLD_MIN_NM};
+    if (fabsf(yaw_rate_rad_s) > OPTICAL_SCAN_YAW_PAUSE_RAD_S) {
+        scan->plateau_since_us = 0;
+        scan->peak_since_us = 0;
+        scan->speed_reference_rad_s = wheel_speed_rad_s;
+        return true;
+    }
+    if (scan->stepping_to_zero) {
+        scan->speed_reference_rad_s = 0.0f;
+    } else {
+        const float ref = scan->speed_reference_rad_s;
+        const float increment = OPTICAL_SCAN_SPIN_UP_RPM_S * OPTICAL_SCAN_RPM_TO_RAD_S * dt;
+        const float next = ref < OPTICAL_SCAN_PEAK_RAD_S
+            ? fminf(OPTICAL_SCAN_PEAK_RAD_S, ref + increment)
+            : fmaxf(OPTICAL_SCAN_PEAK_RAD_S, ref - increment);
+        scan->speed_reference_rad_s = fmaxf(wheel_speed_rad_s - OPTICAL_SCAN_SPEED_LEAD_RAD_S,
+            fminf(next, wheel_speed_rad_s + OPTICAL_SCAN_SPEED_LEAD_RAD_S));
+    }
+    wheel->wheel_cmd_rps = scan->speed_reference_rad_s;
+    wheel->torque_max_nm = scan->stepping_to_zero ? OPTICAL_SCAN_SPIN_DOWN_NM : OPTICAL_SCAN_SPIN_UP_NM;
+    *hold_speed = true;
+
+    const bool peak_requested = !scan->stepping_to_zero &&
+                                scan->speed_reference_rad_s == OPTICAL_SCAN_PEAK_RAD_S;
+    if (!peak_requested) scan->peak_since_us = 0;
+    else if (!scan->peak_since_us) scan->peak_since_us = now;
+    /* Give the drive time to settle near the peak before using the wider band. */
+    const float peak_tolerance = peak_requested && now - scan->peak_since_us >= OPTICAL_SCAN_PEAK_SETTLE_US
+        ? OPTICAL_SCAN_PEAK_TOL_RAD_S : OPTICAL_SCAN_SPEED_TOL_RAD_S;
+    const bool settled = scan->stepping_to_zero
+        ? fabsf(wheel_speed_rad_s) <= OPTICAL_SCAN_SPEED_TOL_RAD_S
+        : peak_requested && fabsf(wheel_speed_rad_s - OPTICAL_SCAN_PEAK_RAD_S) <= peak_tolerance;
+    if (!settled) {
+        scan->plateau_since_us = 0;
+    } else if (!scan->plateau_since_us) {
+        scan->plateau_since_us = now;
+    } else if (now - scan->plateau_since_us >= OPTICAL_SCAN_PLATEAU_US) {
+        scan->stepping_to_zero = !scan->stepping_to_zero;
+        scan->plateau_since_us = 0;
+    }
+    return true;
+}
+
+bool track_horizontal_hold_speed(track_horizontal_pulse_t *pulse, uint64_t now, bool hold_requested,
+                                 const wheel_state_t *wheel, cc_out_t *out)
+{
+    if (!hold_requested) {
+        pulse->hold_started_us = 0;
+        pulse->speed_latched_us = 0;
+        return false;
+    }
+    if (!pulse->hold_started_us) pulse->hold_started_us = now;
+    pulse->end_us = now;
+    pulse->band_direction = 0;
+    /* Coast while post-pulse feedback catches up. */
+    const uint64_t latch_after = pulse->hold_started_us + POINT_SPEED_HOLD_COAST_US;
+    if (!pulse->speed_latched_us && wheel->feedback_us >= latch_after &&
+        isfinite(wheel->vel_rps)) {
+        pulse->locked_speed_rps = wheel->vel_rps;
+        pulse->speed_latched_us = now;
+    }
+    out->torque_max_nm = POINT_SPEED_HOLD_MIN_NM;
+    if (pulse->speed_latched_us) {
+        const float ramp = fminf(1.0f, (now - pulse->speed_latched_us) / POINT_SPEED_HOLD_RAMP_US);
+        out->wheel_cmd_rps = pulse->locked_speed_rps;
+        out->torque_max_nm += ramp * (POINT_SPEED_HOLD_MAX_NM - POINT_SPEED_HOLD_MIN_NM);
+    }
+    return true;
+}
+
+float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
+                             uint64_t observation_us, float error, float body_rate,
+                             float min_torque_nm, float max_torque_nm)
+{
+    if (!isfinite(error) || !isfinite(body_rate)) {
+        pulse->end_us = 0;
+        pulse->band_direction = 0;
+        return 0.0f;
+    }
+    const float distance = fabsf(error);
+    if (distance < TRACK_POINT_HOLD_RAD) {
+        pulse->end_us = now;
+        pulse->band_direction = 0;
+        return 0.0f;
+    }
+    const int band_direction = observation_us && distance > POINT_BOOST_MIN_RAD && distance <= POINT_BOOST_MAX_RAD
+        ? (error > 0.0f ? 1 : -1) : 0;
+    if (band_direction != pulse->band_direction) {
+        pulse->band_direction = band_direction;
+        pulse->band_since_us = observation_us;
+    }
+    const float speed = fabsf(body_rate);
+    /* A corrective impulse accelerates the body in the direction of error. */
+    const bool moving_away = error * body_rate < 0.0f;
+    const bool can_pulse = speed < 0.015f ||
+                           (moving_away && speed < BODY_RATE_REFERENCE_RAD_S);
+    /* Positive wheel torque produces negative body acceleration in the gyro frame. */
+    pulse->holding = distance <= (pulse->holding ? POINT_HOLD_EXIT_RAD : POINT_HOLD_ENTER_RAD);
+    const float damping = pulse->holding && fabsf(body_rate) > QUIET_RATE_RAD_S
+        ? fmaxf(-POINT_HOLD_MAX_NM, fminf(POINT_HOLD_MAX_NM, POINT_HOLD_KD_NM_PER_RAD_S * body_rate))
+        : 0.0f;
+    if (pulse->end_us && now < pulse->end_us) {
+        if (speed < BODY_RATE_REFERENCE_RAD_S && error * pulse->torque_nm < 0.0f)
+            return pulse->torque_nm;
+        pulse->end_us = now;
+        return damping;
+    }
+    if (!can_pulse || now < pulse->next_us || observation_us <= pulse->end_us)
+        return damping;
+    const float strength = fminf(1.0f, (distance - TRACK_POINT_HOLD_RAD) /
+                                      (POINT_HOLD_EXIT_RAD - TRACK_POINT_HOLD_RAD));
+    const float fine_scale = fminf(1.0f, 0.5f + 0.5f * (distance - TRACK_POINT_HOLD_RAD) /
+                                         (POINT_BOOST_MIN_RAD - TRACK_POINT_HOLD_RAD));
+    const bool boost = band_direction && observation_us >= pulse->band_since_us &&
+                       observation_us - pulse->band_since_us >= POINT_BOOST_DWELL_US;
+    const float torque_nm = boost ? max_torque_nm
+                                  : fine_scale * (min_torque_nm + strength * (max_torque_nm - min_torque_nm));
+    if (boost) pulse->band_since_us = observation_us;
+    pulse->end_us = now + 12000u + (uint64_t)(8000.0f * strength);
+    pulse->next_us = pulse->end_us + POINT_PULSE_MIN_PAUSE_US +
+                     (uint64_t)(POINT_PULSE_EXTRA_PAUSE_US * (1.0f - strength));
+    pulse->torque_nm = -copysignf(torque_nm, error);
+    return pulse->torque_nm;
+}
+#endif
+
 
 void track_yaw_start_pulse(track_drive_t *drive, uint64_t now)
 {

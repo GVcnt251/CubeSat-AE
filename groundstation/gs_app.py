@@ -436,10 +436,11 @@ class MainWindow(QtWidgets.QMainWindow):
         ''')
         self.t0 = None
         self.buf = {k: deque(maxlen=HIST) for k in
-                    ("t", "heading", "setpoint", "err", "target_err", "rate", "rate_ref", "wheel", "wheel_cmd")}
+                    ("t", "heading", "setpoint", "err", "optical_y", "target_err", "rate", "rate_ref", "wheel", "wheel_cmd")}
         self.last_state = None
         self.heading_sp = 0.0
         self.vis_times = deque(maxlen=40)
+        self.image_times = deque(maxlen=20)
         self.last_vis = None
         self.pending_vis = None
         self.csv_file = self.csv_writer = None
@@ -450,6 +451,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.track_request_seq = None
         self.track_lease_active = False
         self.track_lease_seen = False
+        self.track_ack_deadline = 0.0
         self.next_track_lease = 0.0
         self.track_next_send = 0.0
         self.last_sim3 = None
@@ -550,6 +552,10 @@ class MainWindow(QtWidgets.QMainWindow):
             sequence = self.send(P.tc_mode, 5)
             if self.track_keepalive and not self.track_lease_active:
                 self.track_request_seq = sequence
+                if sequence is not None:
+                    self.track_ack_deadline = time.monotonic() + 1.0
+                    self.send(P.tc_track_keepalive)
+                    self.next_track_lease = time.monotonic() + 0.06
             return
         self.track_pending = True
         self.track_next_send = 0.0
@@ -905,7 +911,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.curves[a] = p.plot(pen=pg.mkPen('#2365df',width=2),name='Horizontal' if a=='err' else ('Z medida' if a=='wheel' else 'Medida'))
             if b:
                 self.curves[b] = p.plot(pen=pg.mkPen('#2365df',width=1,style=QtCore.Qt.DashLine),name='Z pedida' if a=='wheel' else 'Referência')
-            if a=='err':
+            if a=='err' and self.environment:
+                self.curves['optical_y']=p.plot(pen=pg.mkPen('#16a394',width=2),name='Vertical')
+            elif a=='err':
                 self.sim_curves['err_y']=p.plot(pen=pg.mkPen('#16a394',width=2),name='Vertical')
                 self.sim_curves['err_roll']=p.plot(pen=pg.mkPen('#8c93a3',style=QtCore.Qt.DotLine),name='Roll')
             if a=='wheel':
@@ -1054,6 +1062,13 @@ class MainWindow(QtWidgets.QMainWindow):
         elif self.csv_file:
             self.csv_file.close(); self.csv_file = self.csv_writer = None
 
+    def optical_error(self, now):
+        v = self.pending_vis
+        if (v and v.found and v.accepted and self.vis_times and now - self.vis_times[-1] <= 0.5
+                and math.isfinite(v.err_x) and math.isfinite(v.err_y)):
+            return v.err_x, v.err_y
+        return None
+
     def on_state(self, s):
         self.last_state = s
         tgt_yaw = (s.heading + s.target_err) if s.flag(0) else None
@@ -1065,7 +1080,10 @@ class MainWindow(QtWidgets.QMainWindow):
         b["t"].append((s.t_ms - self.t0) / 1000.0)
         b["heading"].append(s.heading)
         b["setpoint"].append(self.heading_sp if s.mode == 4 else np.nan)
-        b["err"].append(s.err); b["target_err"].append(s.target_err if s.mode == 5 else np.nan)
+        optical = self.optical_error(time.monotonic()) if self.environment else None
+        b["err"].append((optical[0] if optical else np.nan) if self.environment else s.err)
+        b["optical_y"].append(optical[1] if optical else np.nan)
+        b["target_err"].append(s.target_err if s.mode == 5 else np.nan)
         b["rate"].append(s.rate); b["rate_ref"].append(s.rate_ref)
         b["wheel"].append(s.wheel_rpm); b["wheel_cmd"].append(s.wheel_cmd_rpm)
         if self.csv_writer and self.last_sim3 is None:
@@ -1186,9 +1204,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def tick(self):
         now = time.monotonic()
-        if self.track_lease_active and now >= self.next_track_lease:
+        if self.track_request_seq is not None and now >= self.track_ack_deadline:
+            self.track_request_seq = None
+        if (self.track_lease_active or self.track_request_seq is not None) and now >= self.next_track_lease:
             self.send(P.tc_track_keepalive)
-            self.next_track_lease = now + .12
+            self.next_track_lease = now + .06
         if now >= self.next_ping:
             self.send(P.tc_ping)
             if self.last_rx is None or now - self.last_rx > 2.0:
@@ -1250,8 +1270,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.next_track_lease = 0.0
                 if not self.track_lease_active:
                     self.instruments.put('Controlo', 'Modo pedido', 'TRACK recusado', now)
-            elif kind == 'ack' and len(obj) == 3 and self.track_keepalive and obj[0] == P.TC_TRACK_KEEPALIVE and obj[2]:
-                self.track_lease_active = False
+            elif (kind == 'ack' and len(obj) == 3 and self.track_request_seq is not None
+                  and obj[0] == P.TC_TRACK_KEEPALIVE and obj[2] == 0
+                  and 0 < (obj[1] - self.track_request_seq) % 256 < 128):
+                # The firmware accepts a keepalive only from the active TRACK owner.
+                self.track_request_seq = None
+                self.track_lease_active = True
             elif kind=='ack' and len(obj)==3 and obj[0]==P.SIM_CAMERA:
                 self.camera_pending=False
                 if obj[2]:self.camera_hint.setText('Não foi possível mudar de câmara. Verifica OpenCV, o número da webcam e os campos ópticos.')
@@ -1266,7 +1290,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.gimbal_status.setText('Pedido recusado. Seleciona IDLE; para memorizar repouso, espera que o cubo pare. Verifica os valores.')
             elif kind == "vision":
                 self.pending_vis = obj
-                self.vis_times.append(time.time())
+                self.vis_times.append(now)
                 if self.img_every == 0:
                     self.last_vis = obj
             elif kind == "image":
@@ -1277,6 +1301,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.last_vis = self.pending_vis
                 got_image = True
 
+        if got_image:
+            self.image_times.append(now)
         if self.manual_wheels is not None:
             self.manual_wheels.tick(now)
         self.instruments.refresh(now)
@@ -1335,7 +1361,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if s:
             if self.track_lease_active and s.mode == 5:
                 self.track_lease_seen = True
-            elif self.track_lease_seen:
+            elif self.track_lease_seen and s.mode != 5:
                 self.track_lease_active = self.track_lease_seen = False
             self.lbl["mode"].setText("FIXAR ALVO" if s.mode == 5 else P.MODES.get(s.mode, "?"))
             self.lbl["trk"].setText(P.TRK.get(s.trk, "?"))
@@ -1381,6 +1407,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.saturation.setText('Sem telemetria de 3 rodas')
             if self.last_sim3_rx is not None or (self.environment == 1 and not self.read_only):
                 self.metric_wheel.setText('A aguardar telemetria')
+        if self.environment:
+            optical = self.optical_error(now)
+            self.metric_error.setText(f'{optical[0]:+.2f}° / {optical[1]:+.2f}°' if optical else '— / —')
+            if s and s.mode == 5:
+                if s.trk == 3:
+                    self.lbl['control'].setText('À procura do alvo')
+                elif optical is None or s.trk != 1 or not s.flag(0):
+                    self.lbl['control'].setText('À espera de uma medição óptica aceite')
+                else:
+                    status = 'Apontado' if all(abs(error) < 1.0 for error in optical) else 'A corrigir'
+                    self.lbl['control'].setText(f'{status} · erro óptico H {optical[0]:+.2f}° / V {optical[1]:+.2f}°')
         if self.last_rx is None or now-self.last_rx>2:
             self.lbl['control'].setText('A aguardar ligação')
             self.metric_error.setText('— / —')
@@ -1389,8 +1426,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.pending_vis:
             pv = self.pending_vis
             vision_status = 'Alvo aceite' if pv.accepted else 'Candidato por validar' if pv.found else 'Alvo não visível'
-            self.lbl["vision"].setText(f"{vision_status}  {fps:4.1f} fps  {pv.proc_us / 1000:.1f} ms  err={pv.err_x:+.1f}°")
-            self.camera_status.setText(f'{vision_status}  ·  {fps:.0f} imagens/s processadas')
+            if self.environment and now - self.vis_times[-1] > 0.5:
+                vision_status = 'Sem telemetria visual recente'
+            self.lbl["vision"].setText(f"{vision_status}  {fps:4.1f} fps  {pv.proc_us / 1000:.1f} ms")
+            if self.environment:
+                recent = [t for t in self.image_times if now - t <= 3.0]
+                video_fps = (len(recent) - 1) / (recent[-1] - recent[0]) if len(recent) > 1 else 0.0
+                self.camera_status.setText(f'{vision_status}  ·  {video_fps:.1f} fps de vídeo')
+            else:
+                self.camera_status.setText(f'{vision_status}  ·  {fps:.0f} imagens/s processadas')
         camera=self.last_camera
         if camera and (camera.mode or camera.status==4):
             if camera.status in (1,4,5):

@@ -12,6 +12,9 @@ enum {
 
 #ifdef CUBE_TRACK_LIVE
 void wheel_track_feedforward(const float torque_nm[3]);
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+void wheel_track_hold_speed(unsigned axis, float kd_scale);
+#endif
 #define TRACK_RAD_PER_REV 6.28318530718f
 #define TRACK_COMMAND_REV_S 50.0f
 #define TRACK_WHEEL_LIMIT_REV_S 100.0f
