@@ -3,6 +3,7 @@ gs_protocol.py - codificação/descodificação das tramas TMTC (ver docs/TMTC_I
 Implementação independente em Python puro; é testada contra o código C do firmware em
 sim/test_protocol.py.
 """
+import binascii
 import struct
 import time
 from dataclasses import dataclass
@@ -39,12 +40,7 @@ WHEEL_DIAGNOSTICS_ROW = struct.Struct("<BBB6f")
 
 
 def crc16(data: bytes) -> int:
-    crc = 0xFFFF
-    for b in data:
-        crc ^= b << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return crc
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 def pack_frame(type_: int, seq: int, payload: bytes = b"") -> bytes:

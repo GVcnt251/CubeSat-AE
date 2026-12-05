@@ -1,4 +1,7 @@
 #include "wheel.h"
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+#include "track_pointing.h"
+#endif
 
 #include <math.h>
 #include <stdint.h>
@@ -110,10 +113,20 @@ typedef struct {
 
 #ifdef CUBE_TRACK_LIVE
 static float s_track_ff_nm[3];
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+static float s_track_speed_kd_scale[WHEEL_AXIS_COUNT];
+void wheel_track_hold_speed(unsigned axis, float kd_scale) { s_track_speed_kd_scale[axis] = kd_scale; }
+#endif
+
 void wheel_track_feedforward(const float torque_nm[3])
 {
     if (torque_nm) memcpy(s_track_ff_nm, torque_nm, sizeof s_track_ff_nm);
-    else memset(s_track_ff_nm, 0, sizeof s_track_ff_nm);
+    else {
+        memset(s_track_ff_nm, 0, sizeof s_track_ff_nm);
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+        memset(s_track_speed_kd_scale, 0, sizeof s_track_speed_kd_scale);
+#endif
+    }
 }
 #endif
 static wheel_runtime_t s_wheels[WHEEL_AXIS_COUNT];
@@ -449,7 +462,11 @@ static void wheel_send(
         const float velocity = s_sign[axis] * command->wheel_cmd_rps / TWO_PI;
         const float limit = TRACK_WHEEL_LIMIT_REV_S;
         if (command->enable && wheel->state.valid && isfinite(velocity)) {
+#ifndef CUBE_TRACK_HORIZONTAL_ONLY
             const float target = fminf(limit, fmaxf(-limit, velocity));
+#else
+            (void)limit;
+#endif
 #ifdef CUBE_WHEEL_MANUAL
             if (axis == s_manual_wheel_axis) {
                 const bool torque_mode = isfinite(s_manual_wheel_torque);
@@ -485,10 +502,22 @@ static void wheel_send(
             } else
 #endif
             {
+#ifdef CUBE_TRACK_HORIZONTAL_ONLY
+                if (s_track_speed_kd_scale[axis] > 0.0f) {
+                    length = pack_limited_position(buffer, NAN, velocity, command->torque_max_nm,
+                                                   TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S,
+                                                   0.0f, 0.0f, s_track_speed_kd_scale[axis], -1.0f);
+                } else {
+                    length = pack_limited_position(buffer, NAN, 0.0f, command->torque_max_nm,
+                                                   TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S,
+                                                   s_sign[axis] * s_track_ff_nm[axis], 0.0f, 0.0f, -1.0f);
+                }
+#else
                 /* Follow the moteus velocity trajectory from the current position. */
                 length = pack_limited_position(buffer, NAN, target, command->torque_max_nm, limit,
                                                s_sign[axis] * s_track_ff_nm[axis], 1.0f, 1.0f,
                                                command->accel_limit_rps2 / TWO_PI);
+#endif
             }
         } else {
             length = moteus_pack_stop(buffer, 1);
@@ -597,6 +626,13 @@ void wheels_update(
 #if defined(CUBE_TRACK_LIVE) && CUBE_TRACK_LIVE_AXES == 4
     s_live_was_driving = driving;
 #endif
+#if defined(CUBE_TRACK_HORIZONTAL_ONLY) && CUBE_TRACK_LIVE_AXES == 6
+    if (commands) {
+        wheel_receive(WHEEL_AXIS_Y);
+        wheel_receive(WHEEL_AXIS_Z);
+        if (poll_axis == WHEEL_AXIS_X) wheel_receive(WHEEL_AXIS_X);
+    } else
+#endif
     wheel_receive(poll_axis);
 #else
     for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis) wheel_receive(axis);
@@ -622,6 +658,15 @@ void wheels_update(
         /* Send the start and stop to all three drives in this control cycle. */
         for (unsigned axis = 0; axis < WHEEL_AXIS_COUNT; ++axis)
             if (s_motor_id[axis] != 0) wheel_send(axis, &commands[axis]);
+    } else
+#endif
+#if defined(CUBE_TRACK_HORIZONTAL_ONLY) && CUBE_TRACK_LIVE_AXES == 6
+    if (commands) {
+        /* Dispatch both pulse edges on the same control tick, including STOP. */
+        wheel_send(WHEEL_AXIS_Y, &commands[WHEEL_AXIS_Y]);
+        wheel_send(WHEEL_AXIS_Z, &commands[WHEEL_AXIS_Z]);
+        if (poll_axis == WHEEL_AXIS_X && s_motor_id[WHEEL_AXIS_X])
+            wheel_send(WHEEL_AXIS_X, &commands[WHEEL_AXIS_X]);
     } else
 #endif
     if (s_motor_id[poll_axis] != 0) {

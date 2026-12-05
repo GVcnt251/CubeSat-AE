@@ -3,6 +3,7 @@ import json
 import math
 import re
 import socket
+import time
 import zlib
 from base64 import b64decode
 from binascii import unhexlify
@@ -82,7 +83,9 @@ class UdpLink(Link):
         self.sock.sendto(data, self.addr)
 
     def _read(self):
-        while True:
+        # Yield to the GUI and its TRACK timer even under continuous video traffic.
+        deadline = time.monotonic() + 0.012
+        while time.monotonic() < deadline:
             try:
                 data, _ = self.sock.recvfrom(2048)
             except (BlockingIOError, ConnectionResetError):

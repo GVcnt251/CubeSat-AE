@@ -244,24 +244,44 @@ void comms_send_vision(
  * Envio de imagem
  * --------------------------------------------------- */
 
-void comms_send_image(const uint8_t *gray)
+void comms_send_image(const uint8_t *gray, unsigned width)
 {
-    if (!gray || !s_tx_mtx) return;
-    enum { CHUNKS_PER_DATAGRAM = 6 };
-    uint8_t out[CHUNKS_PER_DATAGRAM * (CC_IMG_CHUNK + 5 + CC_FRAME_OVERHEAD)];
-    uint8_t pl[CC_MAX_PAYLOAD];
-    unsigned chunk = 0;
-    ++s_img_id;
+    if (!gray || !s_tx_mtx || (width != CC_IMG_W && width != CC_IMG_W / 2)) return;
+    enum { PREVIEW_W = 40, PREVIEW_H = 30,
+           CHUNKS = PREVIEW_W * PREVIEW_H / CC_IMG_CHUNK };
+    _Static_assert(PREVIEW_W * PREVIEW_H % CC_IMG_CHUNK == 0, "Whole preview chunks");
+    _Static_assert(CHUNKS * (CC_IMG_CHUNK + 5 + CC_FRAME_OVERHEAD) <= 1472,
+                   "Preview must fit a single UDP packet");
+    uint8_t preview[PREVIEW_W * PREVIEW_H];
+    uint8_t out[CHUNKS * (CC_IMG_CHUNK + 5 + CC_FRAME_OVERHEAD)];
+    uint8_t pl[5 + CC_IMG_CHUNK];
+    const unsigned block = width / PREVIEW_W;
+    for (unsigned y = 0; y < PREVIEW_H; ++y) {
+        for (unsigned x = 0; x < PREVIEW_W; ++x) {
+            unsigned sum = 0;
+            const uint8_t *pixel = gray + y * block * width + x * block;
+            for (unsigned row = 0; row < block; ++row) {
+                for (unsigned col = 0; col < block; ++col)
+                    sum += pixel[row * width + col];
+            }
+            preview[y * PREVIEW_W + x] = (uint8_t)(sum / (block * block));
+        }
+    }
+
     xSemaphoreTake(s_tx_mtx, portMAX_DELAY);
     if (s_have_client && s_sock >= 0 && s_ip_ok) {
-        while (chunk < CC_IMG_NCHUNKS) {
-            size_t used = 0;
-            for (unsigned i = 0; i < CHUNKS_PER_DATAGRAM && chunk < CC_IMG_NCHUNKS; ++i) {
-                const size_t n = cc_pack_tm_img_chunk(pl, gray, s_img_id, (uint8_t)chunk++);
-                used += cc_frame_pack(out + used, TM_IMG, ++s_seq, pl, (uint8_t)n);
-            }
-            if (!send_udp_locked(out, used, &s_client)) break;
+        size_t used = 0;
+        pl[0] = ++s_img_id;
+        pl[2] = CHUNKS;
+        pl[3] = PREVIEW_W;
+        pl[4] = PREVIEW_H;
+        for (unsigned chunk = 0; chunk < CHUNKS; ++chunk) {
+            pl[1] = (uint8_t)chunk;
+            memcpy(pl + 5, preview + chunk * CC_IMG_CHUNK, CC_IMG_CHUNK);
+            used += cc_frame_pack(out + used, TM_IMG, ++s_seq, pl, sizeof pl);
         }
+        sendto(s_sock, out, used, MSG_DONTWAIT,
+               (const struct sockaddr *)&s_client, sizeof(s_client));
     }
     xSemaphoreGive(s_tx_mtx);
 }
