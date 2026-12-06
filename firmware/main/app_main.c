@@ -43,6 +43,7 @@ _Static_assert(CUBE_TRACK_LIVE_AXES != 7 || (CONFIG_CUBE_MOTEUS_ID_X && CONFIG_C
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
 static track_horizontal_pulse_t s_horizontal_pulse[WHEEL_AXIS_COUNT];
 static track_optical_scan_t s_optical_scan;
+static track_optical_unload_t s_optical_unload;
 #endif
 static uint64_t s_live_lease_until;
 static uint64_t s_live_stop_until;
@@ -422,6 +423,7 @@ bool track_live_request(void)
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
     memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
     s_optical_scan = (track_optical_scan_t){0};
+    s_optical_unload = (track_optical_unload_t){0};
 #endif
     s_live_drive_us = now;
     track_scan_start(&s_track_scan, g_core.q, now);
@@ -862,10 +864,6 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
             float torque[WHEEL_AXIS_COUNT] = {0};
             *out = (cc3_out_t){0};
-            bool aligned = optical_target_visible && s_recovery.previous == TRACK_POINT;
-            for (unsigned axis = WHEEL_AXIS_Y; axis <= WHEEL_AXIS_Z; ++axis)
-                if (axis_mask & (1u << axis))
-                    aligned = aligned && fabsf(optical_error[axis]) < TRACK_POINT_HOLD_RAD;
             if (optical_scanning) memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
             for (unsigned axis = WHEEL_AXIS_Y; axis <= WHEEL_AXIS_Z; ++axis) {
                 if (!(axis_mask & (1u << axis))) continue;
@@ -885,16 +883,26 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                         wheel->torque_max_nm = 0.002f;
                     }
                 } else if (track_horizontal_hold_speed(
-                        pulse, now, !optical_target_visible || aligned, &wheels[axis], wheel)) {
+                        pulse, now, optical_target_visible, error,
+                        &wheels[axis], wheel)) {
                     if (pulse->speed_latched_us) wheel_track_hold_speed(axis, 0.25f);
                 } else {
                     const float min_torque_nm = axis == WHEEL_AXIS_Z ? 0.035f : 0.020f;
-                    const float max_torque_nm = axis == WHEEL_AXIS_Z ? 0.110f : 0.075f;
+                    const float nominal_max_torque_nm = axis == WHEEL_AXIS_Z ? 0.110f : 0.075f;
+                    const float boost_step_nm = axis == WHEEL_AXIS_Z ? 0.100f : 0.005f;
+                    const float max_torque_nm = axis == WHEEL_AXIS_Z ? 1.000f : nominal_max_torque_nm;
                     torque[axis] = track_horizontal_pulse(
-                        pulse, now, g_core.last_cam, error, body_rate, min_torque_nm, max_torque_nm);
+                        pulse, now, g_core.last_cam, error, body_rate,
+                        min_torque_nm, nominal_max_torque_nm, boost_step_nm, max_torque_nm);
                     wheel->torque_max_nm = max_torque_nm;
                 }
             }
+            const unsigned pointing_axes = (1u << WHEEL_AXIS_Y) | (1u << WHEEL_AXIS_Z);
+            const bool both_in_band = (axis_mask & pointing_axes) == pointing_axes &&
+                                     optical_target_visible && s_recovery.previous == TRACK_POINT &&
+                                     fabsf(optical_error[WHEEL_AXIS_Y]) < TRACK_POINT_AXIS_HOLD_RAD &&
+                                     fabsf(optical_error[WHEEL_AXIS_Z]) < TRACK_POINT_AXIS_HOLD_RAD;
+            track_optical_unload_step(&s_optical_unload, now, both_in_band, s_horizontal_pulse, out);
             wheel_track_feedforward(torque);
             for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
                 g_core.tlm.axis[i].wheel_cmd_rps = out->axis[i].wheel_cmd_rps;

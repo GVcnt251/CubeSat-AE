@@ -5,29 +5,42 @@
 
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
 typedef struct {
-    uint64_t end_us, next_us, band_since_us, hold_started_us, speed_latched_us;
+    uint64_t end_us, next_us, hold_started_us, speed_latched_us;
     float torque_nm;
     int band_direction;
-    bool holding;
+    unsigned band_pulses;
+    bool band_pulse_pending;
+    float band_start_error, band_torque_nm, band_strength;
+    bool braking;
     float locked_speed_rps;
 } track_horizontal_pulse_t;
 
 typedef struct {
-    uint64_t missing_since_us, last_step_us, plateau_since_us, peak_since_us;
+    uint64_t missing_since_us, last_step_us, plateau_since_us, setpoint_since_us;
+    uint64_t descent_step_since_us;
     float speed_reference_rad_s;
-    bool stepping_to_zero;
+    unsigned descent_step;
 } track_optical_scan_t;
 
-#define TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S 50.0f  /* 3000 rpm */
+typedef struct {
+    uint64_t aligned_since_us, last_update_us;
+} track_optical_unload_t;
+
+#define TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S 100.0f  /* 6000 rpm */
 #define TRACK_POINT_HOLD_RAD (TRACK_RAD_PER_REV / 360.0f)  /* 1 degree */
+#define TRACK_POINT_AXIS_HOLD_RAD (2.0f * TRACK_RAD_PER_REV / 360.0f)
+#define TRACK_POINT_SETTLED_RATE_RAD_S 0.015f  /* approx. 0.86 deg/s */
 bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool target_visible,
                              bool can_move, float yaw_rate_rad_s, float wheel_speed_rad_s,
                              cc_out_t *wheel, bool *hold_speed);
-bool track_horizontal_hold_speed(track_horizontal_pulse_t *pulse, uint64_t now, bool hold_requested,
+bool track_horizontal_hold_speed(track_horizontal_pulse_t *pulse, uint64_t now, bool target_visible, float error,
                                  const wheel_state_t *wheel, cc_out_t *out);
+void track_optical_unload_step(track_optical_unload_t *unload, uint64_t now, bool both_in_band,
+                               track_horizontal_pulse_t pulses[WHEEL_AXIS_COUNT], cc3_out_t *out);
 float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
                              uint64_t observation_us, float error, float body_rate,
-                             float min_torque_nm, float max_torque_nm);
+                             float min_torque_nm, float nominal_max_torque_nm,
+                             float boost_step_nm, float max_torque_nm);
 #endif
 
 typedef struct {
