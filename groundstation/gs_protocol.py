@@ -301,6 +301,7 @@ class ImageAssembler:
 # ---- telecomandos
 def tc_ping(seq): return pack_frame(TC_PING, seq)
 TC_TRACK_KEEPALIVE = 0x8A
+TC_ALIGNMENT_BUZZER = 0x8F
 def tc_track_keepalive(seq): return pack_frame(TC_TRACK_KEEPALIVE, seq)
 def tc_mode(seq, m): return pack_frame(TC_SET_MODE, seq, bytes([m]))
 def tc_wheel(seq, rpm): return pack_frame(TC_SET_WHEEL, seq, struct.pack("<f", rpm))
@@ -309,6 +310,7 @@ def tc_heading(seq, deg): return pack_frame(TC_SET_HEADING, seq, struct.pack("<f
 def tc_aim(seq, deg): return pack_frame(TC_SET_AIM, seq, struct.pack("<f", deg))
 def tc_gain(seq, gid, v): return pack_frame(TC_SET_GAIN, seq, struct.pack("<Bf", gid, v))
 def tc_recal(seq): return pack_frame(TC_RECAL, seq)
+def tc_alignment_buzzer(seq, enabled): return pack_frame(TC_ALIGNMENT_BUZZER, seq, bytes([int(enabled)]))
 def tc_stream(seq, state_hz, vision_hz, img_every): return pack_frame(TC_STREAM_CFG, seq, bytes([state_hz, vision_hz, img_every]))
 def sim_shove(seq, deg): return pack_frame(SIM_SHOVE, seq, struct.pack("<f", deg))
 

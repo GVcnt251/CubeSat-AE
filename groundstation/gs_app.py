@@ -10,10 +10,11 @@ import ipaddress
 import sys
 import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtMultimedia, QtWidgets
 
 import gs_protocol as P
 from gs_link import SerialJsonLink, SerialLink, UdpLink
@@ -22,6 +23,7 @@ from gs_instruments import Instruments, button, disabled
 from gs_manual_wheels import ManualWheels
 
 HIST = 600  # amostras por gráfico (30 s a 20 Hz)
+ALIGNMENT_BAND_DEG = 2.0
 
 
 class PoseBuffer:
@@ -102,6 +104,8 @@ class Cube3DWidget(QtWidgets.QWidget):
         self.wheel_phase = 0.0
         self.wheel_rpm = 0.0
         self.target_yaw_deg = None
+        self.optical_target = None
+        self.use_camera_target = False
         self.roll_deg = self.pitch_deg = self.target_pitch_deg = 0.0
         self.tilts = PoseBuffer()
         self.wheel_speeds = (0.0, 0.0, 0.0)
@@ -175,8 +179,8 @@ class Cube3DWidget(QtWidgets.QWidget):
         return np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]]) @ np.array(
             [[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
 
-    def relative_geometry(self):
-        relative=self.rotation_matrix(self.gimbal_reference).T @ self.rotation_matrix()
+    def relative_geometry(self, attitude=None):
+        relative=self.rotation_matrix(self.gimbal_reference).T @ self.rotation_matrix(attitude)
         p=math.asin(float(np.clip(-relative[2,0],-1,1)))
         if abs(math.cos(p))>1e-7:
             r,y=math.atan2(relative[2,1],relative[2,2]),math.atan2(relative[1,0],relative[0,0])
@@ -234,10 +238,16 @@ class Cube3DWidget(QtWidgets.QWidget):
         qp.drawEllipse(QtCore.QPointF(*center[1,:2]),3.5,3.5)
 
     def pointing_geometry(self):
-        """Eixo óptico e alvo no mesmo plano e raio: erro zero => pontos coincidentes."""
-        axis = np.array([[r, 0, 0] for r in (0.5, 1.15)]) @ self.rotation_matrix().T
-        target = None
-        if self.target_yaw_deg is not None:
+        """Eixo óptico e alvo detetado, projetados no referencial da vista 3D."""
+        rotation = self.rotation_matrix()
+        axis = np.array([[r, 0, 0] for r in (0.5, 1.15)]) @ rotation.T
+        if self.optical_target is None:
+            return axis, None
+        if self.use_camera_target or self.target_yaw_deg is None:
+            horizontal, vertical = map(math.radians, self.optical_target)
+            ray = np.array([[1.0, math.tan(horizontal), math.tan(vertical)]])
+            target = 1.15 * (ray @ rotation.T) / np.linalg.norm(ray)
+        else:
             ty = math.radians(self.target_yaw_deg)
             tp = math.radians(self.target_pitch_deg or 0)
             target = np.array([[1.15 * math.cos(tp)*math.cos(ty), 1.15 * math.cos(tp)*math.sin(ty), -1.15*math.sin(tp)]])
@@ -409,6 +419,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.managed_session = managed_session
         self.session_exit = 0
         self.img_every = img_every
+        # Leave room for preview packets on the physical Wi-Fi link.
+        physical_wifi = environment == 1 and isinstance(link, UdpLink)
+        self.stream_state_hz = 5 if physical_wifi else 20
+        self.preview_queue = deque(maxlen=5 if physical_wifi else 1)
         self.setWindowTitle(title)
         self.resize(1440, 920)
         self.setMinimumSize(1120, 740)
@@ -438,6 +452,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.buf = {k: deque(maxlen=HIST) for k in
                     ("t", "heading", "setpoint", "err", "optical_y", "target_err", "rate", "rate_ref", "wheel", "wheel_cmd")}
         self.last_state = None
+        self.last_attitude_rx = None
+        self.live_attitude_valid = False
         self.heading_sp = 0.0
         self.vis_times = deque(maxlen=40)
         self.image_times = deque(maxlen=20)
@@ -451,6 +467,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.track_request_seq = None
         self.track_lease_active = False
         self.track_lease_seen = False
+        self.track_last_state_ms = None
         self.track_ack_deadline = 0.0
         self.next_track_lease = 0.0
         self.track_next_send = 0.0
@@ -515,7 +532,9 @@ class MainWindow(QtWidgets.QMainWindow):
         right.addWidget(legacy_plots, 2)
         grid.addLayout(right,1)
         advanced = QtWidgets.QScrollArea(); advanced.setWidgetResizable(True)
-        advanced.setWidget(self._build_advanced()); self.tabs.addTab(advanced, 'Definições avançadas')
+        advanced.setWidget(self._build_advanced())
+        advanced_tab = self.tabs.addTab(advanced, 'Definições avançadas')
+        self.tabs.setTabVisible(advanced_tab, self.environment == 0)
         self.manual_wheels = ManualWheels(self.send) if self.environment == 1 else None
         if self.manual_wheels is not None:
             self.tabs.addTab(self.manual_wheels, 'Rodas')
@@ -527,7 +546,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(30)
         self.send(P.tc_ping)
-        self.send(P.tc_stream, 20, 20, self.img_every)
+        self.send(P.tc_stream, self.stream_state_hz, 20, self.img_every)
+        self._mute_cube_buzzer()
+
+    def _mute_cube_buzzer(self):
+        if self.environment and not self.read_only:
+            self.send(P.tc_alignment_buzzer, False)
+
+    def _update_alignment_sound(self, aligned):
+        should_play = aligned and self.alignment_sound.isChecked()
+        if should_play and not self.alignment_tone.isPlaying():
+            self.alignment_tone.play()
+        elif not should_play and self.alignment_tone.isPlaying():
+            self.alignment_tone.stop()
 
     def send(self, make, *args):
         if self.read_only or self.transport_error or (self.environment and make.__name__.startswith('sim_')):
@@ -553,12 +584,28 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.track_keepalive and not self.track_lease_active:
                 self.track_request_seq = sequence
                 if sequence is not None:
-                    self.track_ack_deadline = time.monotonic() + 1.0
+                    self.track_lease_seen = False
+                    self.track_last_state_ms = self.last_state.t_ms if self.last_state is not None else None
+                    self.track_ack_deadline = time.monotonic() + 2.5
                     self.send(P.tc_track_keepalive)
                     self.next_track_lease = time.monotonic() + 0.06
             return
         self.track_pending = True
         self.track_next_send = 0.0
+
+    def _observe_track_mode(self, state):
+        if self.track_request_seq is None and not self.track_lease_active:
+            return
+        if self.track_last_state_ms is not None:
+            elapsed = (state.t_ms - self.track_last_state_ms) & 0xFFFFFFFF
+            if not 0 < elapsed < 0x80000000:
+                return
+        self.track_last_state_ms = state.t_ms
+        if state.mode == 5:
+            self.track_request_seq = None
+            self.track_lease_active = self.track_lease_seen = True
+        elif self.track_lease_seen:
+            self.track_lease_active = self.track_lease_seen = False
 
     def stop_control(self):
         if self.manual_wheels is not None:
@@ -566,14 +613,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.center_pending=False
         self.track_pending = False
         self.track_request_seq = None
-        self.track_lease_active = False
+        self.track_lease_active = self.track_lease_seen = False
         self.send(P.tc_mode, 1)
 
     def recalibrate(self):
         self.center_pending=False
         self.track_pending = False
         self.track_request_seq = None
-        self.track_lease_active = False
+        self.track_lease_active = self.track_lease_seen = False
         self.send(P.tc_recal)
 
     def _spin(self, lo, hi, val, dec=1, step=1.0, suffix=""):
@@ -635,6 +682,7 @@ class MainWindow(QtWidgets.QMainWindow):
         fix.clicked.connect(self.fix_target)
         gl.addWidget(fix, 0, 0, 1, 3)
         self.center_button=QtWidgets.QPushButton('CENTRAR NA WEBCAM')
+        self.center_button.setVisible(self.environment == 0)
         self.center_button.setEnabled(self.webcam_only)
         self.center_button.setToolTip('Volta à direção central da webcam e mantém-na. FIXAR ALVO retoma o seguimento do papel.')
         self.center_button.clicked.connect(self.center_camera)
@@ -645,9 +693,19 @@ class MainWindow(QtWidgets.QMainWindow):
         rb = QtWidgets.QPushButton("RECALIBRAR (cubo parado!)")
         rb.clicked.connect(self.recalibrate)
         gl.addWidget(rb, 3, 0, 1, 3)
+        self.alignment_sound = QtWidgets.QCheckBox('Apito no PC (até 2°)')
+        self.alignment_sound.setChecked(True)
+        self.alignment_sound.setVisible(not self.read_only)
+        self.alignment_tone = QtMultimedia.QSoundEffect(self)
+        sound_file = Path(__file__).resolve().with_name('alignment-whistle.wav')
+        self.alignment_tone.setSource(QtCore.QUrl.fromLocalFile(str(sound_file)))
+        self.alignment_tone.setLoopCount(QtMultimedia.QSoundEffect.Infinite)
+        self.alignment_tone.setVolume(0.55)
+        gl.addWidget(self.alignment_sound, 4, 0, 1, 3)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox('Empurrões'); gl = QtWidgets.QGridLayout(g)
+        g.setVisible(self.environment == 0)
         g.setEnabled(not self.read_only)
         for row, (axis, magnitude) in enumerate((('X',20),('Y',10))):
             for col, sign in enumerate((-1,1)):
@@ -665,6 +723,7 @@ class MainWindow(QtWidgets.QMainWindow):
         custom.clicked.connect(lambda: self.send(P.sim_shove_xy,self.shove_x.value(),self.shove_y.value()))
         gl.addWidget(custom,5,0,1,2); lay.addWidget(g)
         g = QtWidgets.QGroupBox('Câmara'); vl = QtWidgets.QVBoxLayout(g)
+        g.setVisible(self.environment == 0)
         g.setEnabled(not self.read_only)
         self.webcam_button=QtWidgets.QPushButton('Ligar webcam');self.webcam_button.setCheckable(True)
         self.webcam_button.toggled.connect(self._request_camera)
@@ -875,11 +934,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.send(P.sim_rest)
         self.gimbal_status.setText('A aguardar confirmação da referência…')
 
-    def _update_reference_labels(self,relative,planes):
-        for label,name,value in zip(self.relative_labels,('Roll','Pitch','Yaw'),relative):
-            label.setText(f'{name} {value:+.2f}°')
-        for label,name,value in zip(self.plane_labels,('XY','XZ','YZ'),planes):
-            label.setText(f'{name} {value:.2f}°')
+    def _update_reference_labels(self, relative=None, planes=None):
+        for i, (label, name) in enumerate(zip(self.relative_labels, ('Roll', 'Pitch', 'Yaw'))):
+            label.setText(f'{name} —' if relative is None else f'{name} {relative[i]:+.2f}°')
+        for i, (label, name) in enumerate(zip(self.plane_labels, ('XY', 'XZ', 'YZ'))):
+            label.setText(f'{name} —' if planes is None else f'{name} {planes[i]:.2f}°')
 
     def _send_gain(self):
         r = self.gains.currentRow()
@@ -931,6 +990,7 @@ class MainWindow(QtWidgets.QMainWindow):
         g3d = QtWidgets.QGroupBox("Gimbal 3D · arrastar para rodar, roda para zoom")
         v3d = QtWidgets.QVBoxLayout(g3d)
         self.cube3d = Cube3DWidget()
+        self.cube3d.use_camera_target = self.environment != 0
         self.cube3d.pose_readout = not self.read_only
         pose_bar = QtWidgets.QHBoxLayout()
         self.quat_label = QtWidgets.QLabel('q [w, x, y, z]   —')
@@ -983,7 +1043,7 @@ class MainWindow(QtWidgets.QMainWindow):
         vb.addItem(self.search_box)
         vb.setRange(xRange=(0,320),yRange=(0,240),padding=0);vb.disableAutoRange()
         virtual_layout.addWidget(self.cam)
-        self.camera_tabs.addTab(virtual_page,'Câmara virtual')
+        self.camera_tabs.addTab(virtual_page, 'Câmara ESP' if self.environment else 'Câmara virtual')
         self.raw_cam=pg.GraphicsLayoutWidget();self.raw_cam.setBackground('#101d2e')
         raw_view=self.raw_cam.addViewBox(lockAspect=True,invertY=True)
         self.raw_item=pg.ImageItem(np.full((320,240),128,np.uint8),levels=(0,255))
@@ -991,16 +1051,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.raw_dot=pg.ScatterPlotItem(size=16,pen=pg.mkPen('#30baa8',width=2),brush=None,symbol='o')
         raw_view.addItem(self.raw_dot)
         raw_view.setRange(xRange=(0,320),yRange=(0,240),padding=0);raw_view.disableAutoRange()
-        self.camera_tabs.addTab(self.raw_cam,'Webcam completa')
-        self.video_toggle = button('Mostrar imagem')
-        self.video_toggle.setCheckable(True)
-        self.video_toggle.setChecked(True)
-        self.video_toggle.toggled.connect(self.camera_tabs.setVisible)
-        bar = QtWidgets.QHBoxLayout()
-        bar.addWidget(self.video_toggle)
-        for name in ('Focar','Contínuo','Infinito'):
-            bar.addWidget(disabled(name))
-        vl.addLayout(bar)
+        webcam_tab = self.camera_tabs.addTab(self.raw_cam, 'Webcam completa')
+        self.camera_tabs.setTabVisible(webcam_tab, self.environment == 0)
+        if self.environment == 0:
+            self.video_toggle = button('Mostrar imagem')
+            self.video_toggle.setCheckable(True)
+            self.video_toggle.setChecked(True)
+            self.video_toggle.toggled.connect(self.camera_tabs.setVisible)
+            bar = QtWidgets.QHBoxLayout()
+            bar.addWidget(self.video_toggle)
+            for name in ('Focar','Contínuo','Infinito'):
+                bar.addWidget(disabled(name))
+            vl.addLayout(bar)
         thresholds = QtWidgets.QGroupBox('Análise local de luminância')
         thresholds.setCheckable(True)
         thresholds.setChecked(False)
@@ -1017,6 +1079,7 @@ class MainWindow(QtWidgets.QMainWindow):
             opts.labelForField(widget).hide()
             thresholds.toggled.connect(widget.setVisible)
             thresholds.toggled.connect(opts.labelForField(widget).setVisible)
+        thresholds.setVisible(self.environment == 0)
         vl.addWidget(thresholds)
         self.camera_status = QtWidgets.QLabel('A aguardar imagem da câmara')
         self.camera_status.setStyleSheet('color: #748398; font-size: 11px;')
@@ -1072,7 +1135,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def on_state(self, s):
         self.last_state = s
         tgt_yaw = (s.heading + s.target_err) if s.flag(0) else None
-        if not self.cube3d.has_gimbal and (self.last_sim3_rx is None or time.monotonic()-self.last_sim3_rx > .5):
+        if (self.last_attitude_rx is None and not self.cube3d.has_gimbal
+                and (self.last_sim3_rx is None or time.monotonic() - self.last_sim3_rx > .5)):
             self.cube3d.set_state(s.heading, s.wheel_rpm, tgt_yaw, t_ms=s.t_ms)
         if self.t0 is None:
             self.t0 = s.t_ms
@@ -1089,6 +1153,40 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.csv_writer and self.last_sim3 is None:
             self.csv_writer.writerow([s.t_ms,s.mode,s.trk,s.vbat]+['']*12+
                                      [s.heading,s.rate,s.err,s.wheel_rpm,s.wheel_cmd_rpm,s.torque]+self._gimbal_csv_fields())
+
+    def on_state3(self, obj, now):
+        imu_status, _, states = obj
+        self.last_attitude_rx = now
+        calibrating = any(s.mode == 0 or not s.flag(3) for s in states)
+        attitude = tuple(s.heading for s in states)
+        if imu_status or calibrating or not all(map(math.isfinite, attitude)):
+            self.live_attitude_valid = False
+            self.cube3d.pose_readout = False
+            self._update_reference_labels()
+            if imu_status == 2:
+                status = 'A IMU precisa de recalibração'
+            elif calibrating:
+                status = 'A aguardar o fim da calibração da IMU'
+            else:
+                status = 'A aguardar atitude válida da IMU'
+            self.reference_status.setText(status)
+            return
+
+        cube = self.cube3d
+        if not self.live_attitude_valid:
+            cube.poses, cube.tilts = PoseBuffer(), PoseBuffer()
+        self.live_attitude_valid = True
+        cube.pose_readout = True
+        roll, pitch, yaw = attitude
+        z = states[2]
+        target_yaw = yaw + z.target_err if z.flag(0) else None
+        cube.wheel_speeds = tuple(s.wheel_rpm if math.isfinite(s.wheel_rpm) else 0.0 for s in states)
+        cube.set_state(yaw, cube.wheel_speeds[2], target_yaw, t_ms=z.t_ms)
+        cube.tilts.push(z.t_ms, roll, pitch, None, now)
+
+        # TM_STATE3 already contains the attitude relative to the firmware's calibration pose.
+        self._update_reference_labels(*cube.relative_geometry(attitude))
+        self.reference_status.setText('Ângulos relativos à posição de calibração da IMU')
 
     def on_usb_attitude(self, sample, angles, now):
         roll, pitch, yaw = angles
@@ -1146,7 +1244,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self.camera_pending:
             self.webcam_button.blockSignals(True);self.webcam_button.setChecked(obj.mode==1);self.webcam_button.blockSignals(False)
         self.webcam_button.setText('Desligar webcam' if obj.mode==1 else 'Ligar webcam')
-        if obj.mode in (1,2) and old_mode==0:self.camera_tabs.setCurrentIndex(1)
+        if not self.environment and obj.mode in (1, 2) and old_mode == 0:
+            self.camera_tabs.setCurrentIndex(1)
         if obj.mode==0 and old_mode in (1,2):self.camera_tabs.setCurrentIndex(0)
         if obj.status in (4,5) and (old_status!=obj.status or old_mode!=obj.mode):
             for item in (self.raw_item,self.img_item):
@@ -1211,8 +1310,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.next_track_lease = now + .06
         if now >= self.next_ping:
             self.send(P.tc_ping)
+            self._mute_cube_buzzer()
             if self.last_rx is None or now - self.last_rx > 2.0:
-                self.send(P.tc_stream, 20, 20, self.img_every)
+                self.send(P.tc_stream, self.stream_state_hz, 20, self.img_every)
             self.next_ping = now + 1.0
         got_image = False
         try:
@@ -1252,7 +1352,11 @@ class MainWindow(QtWidgets.QMainWindow):
                 continue
             self.instruments.ingest(kind,obj,now)
             if kind == "state":
+                self._observe_track_mode(obj)
                 self.on_state(obj)
+            elif kind == 'state3' and self.environment and not self.read_only:
+                self._observe_track_mode(obj[2][2])
+                self.on_state3(obj, now)
             elif kind == 'wheel_diagnostics' and self.manual_wheels is not None:
                 self.manual_wheels.on_report(obj, now)
             elif kind == 'sim3':
@@ -1294,12 +1398,25 @@ class MainWindow(QtWidgets.QMainWindow):
                 if self.img_every == 0:
                     self.last_vis = obj
             elif kind == "image":
-                self.instruments.image(obj[1],obj[1].nbytes)
-                self.img_item.setImage(obj[1].T, levels=(0, 255))
-                self.img_item.setRect(QtCore.QRectF(0,0,320,240))
-                if self.pending_vis is not None:
-                    self.last_vis = self.pending_vis
-                got_image = True
+                self.preview_queue.append((obj[1], self.pending_vis))
+
+        if self.preview_queue:
+            # Wi-Fi can deliver several frames in one poll. Present them over
+            # successive ticks and drop the oldest when the queue fills.
+            image, vision = self.preview_queue.popleft()
+            self.instruments.image(image, image.nbytes)
+            self.img_item.setImage(image.T, levels=(0, 255))
+            self.img_item.setRect(QtCore.QRectF(0, 0, 320, 240))
+            if vision is not None:
+                self.last_vis = vision
+            got_image = True
+
+        optical_target = self.optical_error(now)
+        aligned = optical_target is not None and all(abs(error) <= ALIGNMENT_BAND_DEG for error in optical_target)
+        self._update_alignment_sound(aligned)
+        if self.cube3d.optical_target != optical_target:
+            self.cube3d.optical_target = optical_target
+            self.cube3d.update()
 
         if got_image:
             self.image_times.append(now)
@@ -1359,10 +1476,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.send(P.tc_mode, 5)
                 self.track_next_send = now + 0.5
         if s:
-            if self.track_lease_active and s.mode == 5:
-                self.track_lease_seen = True
-            elif self.track_lease_seen and s.mode != 5:
-                self.track_lease_active = self.track_lease_seen = False
             self.lbl["mode"].setText("FIXAR ALVO" if s.mode == 5 else P.MODES.get(s.mode, "?"))
             self.lbl["trk"].setText(P.TRK.get(s.trk, "?"))
             self.lbl["flags"].setText(" ".join(n for b, n in P.FLAGS.items() if s.flag(b)) or "—")
@@ -1408,7 +1521,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.last_sim3_rx is not None or (self.environment == 1 and not self.read_only):
                 self.metric_wheel.setText('A aguardar telemetria')
         if self.environment:
-            optical = self.optical_error(now)
+            optical = optical_target
             self.metric_error.setText(f'{optical[0]:+.2f}° / {optical[1]:+.2f}°' if optical else '— / —')
             if s and s.mode == 5:
                 if s.trk == 3:
@@ -1416,13 +1529,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 elif optical is None or s.trk != 1 or not s.flag(0):
                     self.lbl['control'].setText('À espera de uma medição óptica aceite')
                 else:
-                    status = 'Apontado' if all(abs(error) < 1.0 for error in optical) else 'A corrigir'
+                    status = 'Apontado' if aligned else 'A corrigir'
                     self.lbl['control'].setText(f'{status} · erro óptico H {optical[0]:+.2f}° / V {optical[1]:+.2f}°')
         if self.last_rx is None or now-self.last_rx>2:
             self.lbl['control'].setText('A aguardar ligação')
             self.metric_error.setText('— / —')
         if self.last_gimbal_rx is not None and now-self.last_gimbal_rx>1:
             self.reference_status.setText('Sem telemetria do gimbal · última posição retida')
+        elif self.last_attitude_rx is not None and now - self.last_attitude_rx > 2:
+            message = 'Sem telemetria recente da IMU'
+            if self.live_attitude_valid:
+                message += ' · última posição retida'
+            self.reference_status.setText(message)
         if self.pending_vis:
             pv = self.pending_vis
             vision_status = 'Alvo aceite' if pv.accepted else 'Candidato por validar' if pv.found else 'Alvo não visível'
@@ -1493,6 +1611,7 @@ class MainWindow(QtWidgets.QMainWindow):
             label.setText(value)
 
     def closeEvent(self, e):
+        self.alignment_tone.stop()
         if self.manual_wheels is not None:
             self.manual_wheels.stop()
         self.timer.stop()

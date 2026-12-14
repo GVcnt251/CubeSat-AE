@@ -163,9 +163,14 @@ void comms_init(void)
 
 static bool send_udp_locked(const uint8_t *out, size_t size, const struct sockaddr_in *to)
 {
-    const int sent = sendto(s_sock, out, size, 0, (const struct sockaddr *)to, sizeof(*to));
+    const int sent = sendto(s_sock, out, size, MSG_DONTWAIT, (const struct sockaddr *)to, sizeof(*to));
     if (sent >= 0 && (size_t)sent == size) return true;
-    ESP_LOGW(TAG, "Falha no envio UDP");
+    static int64_t next_warning_us;
+    const int64_t now = esp_timer_get_time();
+    if (now >= next_warning_us) {
+        ESP_LOGW(TAG, "Falha no envio UDP");
+        next_warning_us = now + 1000000;
+    }
     return false;
 }
 
@@ -300,10 +305,6 @@ static void handle_tc(
     const struct sockaddr_in *from)
 {
     uint8_t status = ACK_OK;
-    const struct sockaddr_in *reply_to = NULL;
-#ifndef CUBE_TRACK_LIVE
-    (void)from;
-#endif
 
     if (type == TC_PING) {
 
@@ -313,22 +314,38 @@ static void handle_tc(
 
 #ifdef CUBE_BENCH_TRACE
     } else if (type == TC_BENCH_TRACE) {
-        reply_to = from;
         if (len == 0) {
             uint8_t info[BENCH_TRACE_INFO_SIZE];
             CORE_LOCK();
             bench_trace_pack_info(info);
             CORE_UNLOCK();
-            send_frame_to(TM_BENCH_TRACE_INFO, info, sizeof info, reply_to);
+            send_frame_to(TM_BENCH_TRACE_INFO, info, sizeof info, from);
         } else if (len == BENCH_TRACE_REQUEST_SIZE) {
             uint8_t sample[BENCH_TRACE_SAMPLE_SIZE];
             CORE_LOCK();
             const bool available = bench_trace_pack_sample(sample, p);
             CORE_UNLOCK();
-            if (available) send_frame_to(TM_BENCH_TRACE_SAMPLE, sample, sizeof sample, reply_to);
+            if (available) send_frame_to(TM_BENCH_TRACE_SAMPLE, sample, sizeof sample, from);
             else status = ACK_BAD_ARG;
         } else {
             status = ACK_BAD_LEN;
+        }
+#endif
+#ifdef CONFIG_CUBE_ALIGNMENT_BUZZER
+    } else if (type == TC_ALIGNMENT_BUZZER) {
+        if (len != 1) {
+            status = ACK_BAD_LEN;
+        } else {
+            CORE_LOCK();
+            if (p[0] <= 1) {
+                status = alignment_buzzer_enable(p[0] != 0) ? ACK_OK : ACK_BAD_ARG;
+            } else if (p[0] == 2 && g_core.mode == CC_MODE_IDLE) {
+                const uint64_t now = (uint64_t)esp_timer_get_time();
+                status = alignment_buzzer_test(now) ? ACK_OK : ACK_BAD_ARG;
+            } else {
+                status = ACK_BAD_ARG;
+            }
+            CORE_UNLOCK();
         }
 #endif
     } else if (type == TC_STREAM_CFG) {
@@ -465,7 +482,7 @@ static void handle_tc(
     );
 
     if (n <= sizeof(ack)) {
-        send_frame_to(TM_ACK, ack, (uint8_t)n, reply_to);
+        send_frame_to(TM_ACK, ack, (uint8_t)n, from);
     }
 }
 
@@ -521,22 +538,14 @@ void comms_task(void *arg)
         }
 
         if (s_sock >= 0) {
-
-            uint8_t rx[512];
-
-            struct sockaddr_in from;
-            socklen_t fl = sizeof(from);
-
-            int n = recvfrom(
-                s_sock,
-                rx,
-                sizeof(rx),
-                MSG_DONTWAIT,
-                (struct sockaddr *)&from,
-                &fl
-            );
-
-            if (n > 0) {
+            /* Drain short bursts before sending the next telemetry batch. */
+            for (unsigned received = 0; received < 8; ++received) {
+                uint8_t rx[512];
+                struct sockaddr_in from;
+                socklen_t fl = sizeof(from);
+                int n = recvfrom(s_sock, rx, sizeof(rx), MSG_DONTWAIT,
+                                 (struct sockaddr *)&from, &fl);
+                if (n <= 0) break;
 
                 cc_parser_t parser;
                 cc_parser_init(&parser);

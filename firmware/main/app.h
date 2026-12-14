@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -36,6 +37,16 @@ bool track_probe_arm(void);
 #ifdef CUBE_TRACK_DIRECT
 bool track_direct_request(void);
 #endif
+#endif
+
+#ifdef CONFIG_CUBE_ALIGNMENT_BUZZER
+enum { TC_ALIGNMENT_BUZZER = 0x8F };
+void alignment_buzzer_init(void);
+/* After initialization these functions run with the core mutex held. */
+bool alignment_buzzer_enable(bool enabled);
+bool alignment_buzzer_test(uint64_t now);
+void alignment_buzzer_detection(uint64_t now, const cc_vision_t *vision);
+void alignment_buzzer_update(uint64_t now, bool imu_valid, bool idle);
 #endif
 
 /* Telemetry configuration (TC_STREAM_CFG). */
