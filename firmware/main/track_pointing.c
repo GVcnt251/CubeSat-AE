@@ -42,8 +42,8 @@
 #define OPTICAL_SCAN_DESCENT_INTERVAL_US 1500000u
 #define OPTICAL_SCAN_SETTLE_US 2000000u
 #define OPTICAL_SCAN_RPM_TO_RAD_S (TRACK_RAD_PER_REV / 60.0f)
-#define OPTICAL_SCAN_PEAK_RPM 1500.0f
-#define OPTICAL_SCAN_DESCENT_STEPS 4u
+#define OPTICAL_SCAN_PEAK_RPM 3000.0f
+#define OPTICAL_SCAN_DESCENT_STEPS 8u
 #define OPTICAL_SCAN_PEAK_RAD_S (OPTICAL_SCAN_PEAK_RPM * OPTICAL_SCAN_RPM_TO_RAD_S)
 #define OPTICAL_SCAN_SETTLE_TOL_RAD_S (25.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
 #define OPTICAL_SCAN_SPEED_TOL_RAD_S (10.0f * OPTICAL_SCAN_RPM_TO_RAD_S)
@@ -52,6 +52,22 @@
 #define OPTICAL_SCAN_SPIN_UP_NM 0.030f
 #define OPTICAL_SCAN_SPIN_DOWN_NM 0.054f
 #define OPTICAL_SCAN_YAW_PAUSE_RAD_S 0.120f
+
+bool track_optical_memory_step(track_optical_memory_t *memory, uint64_t now, bool visible,
+                               bool aligned, const float target_world[3])
+{
+    if (visible) {
+        memory->lost_since_us = 0;
+        memory->aligned = aligned;
+        if (aligned) memcpy(memory->target_world, target_world, sizeof memory->target_world);
+        return false;
+    }
+    if (!memory->aligned) return false;
+    if (!memory->lost_since_us) memory->lost_since_us = now;
+    if (now - memory->lost_since_us < TRACK_OPTICAL_OCCLUSION_US) return true;
+    memory->aligned = false;
+    return false;
+}
 
 bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool target_visible,
                              bool can_move, float yaw_rate_rad_s, float wheel_speed_rad_s,
@@ -137,7 +153,7 @@ bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool targ
 bool track_horizontal_hold_speed(track_horizontal_pulse_t *pulse, uint64_t now, bool target_visible, float error,
                                  const wheel_state_t *wheel, cc_out_t *out)
 {
-    const bool within_axis_band = target_visible && fabsf(error) < TRACK_POINT_AXIS_HOLD_RAD;
+    const bool within_axis_band = target_visible && fabsf(error) <= TRACK_POINT_AXIS_HOLD_RAD;
     const bool hold_requested = within_axis_band || (!target_visible && !pulse->braking);
     if (!hold_requested) {
         pulse->hold_started_us = 0;
@@ -192,8 +208,7 @@ void track_optical_unload_step(track_optical_unload_t *unload, uint64_t now, boo
 
 float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
                              uint64_t observation_us, float error, float body_rate,
-                             float min_torque_nm, float nominal_max_torque_nm,
-                             float boost_step_nm, float max_torque_nm)
+                             const track_optical_pulse_tuning_t *tuning)
 {
     const bool target_valid = observation_us && isfinite(error);
     const float distance = fabsf(error);
@@ -238,7 +253,12 @@ float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
                                 (POINT_HOLD_EXIT_RAD - TRACK_POINT_HOLD_RAD));
     const float fine_scale = fminf(1.0f, 0.5f + 0.5f * (distance - TRACK_POINT_HOLD_RAD) /
                                          (POINT_BOOST_MIN_RAD - TRACK_POINT_HOLD_RAD));
-    float torque_nm = fine_scale * (min_torque_nm + strength * (nominal_max_torque_nm - min_torque_nm));
+    float torque_nm = fine_scale * (tuning->min_torque_nm +
+                        strength * (tuning->nominal_max_torque_nm - tuning->min_torque_nm));
+    if (distance >= POINT_BOOST_MIN_RAD) {
+        const float initial_nm = (torque_nm + tuning->initial_boost_nm) * tuning->initial_scale;
+        torque_nm = fminf(tuning->max_torque_nm, fmaxf(tuning->initial_min_torque_nm, initial_nm));
+    }
     if (band_direction) {
         /* Compare against a frame captured after the previous impulse and its pause. */
         if (pulse->band_pulse_pending && observation_us < pulse->next_us)
@@ -250,7 +270,7 @@ float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
         }
         if (pulse->band_pulse_pending && ++pulse->band_pulses == POINT_BOOST_GROUP_SIZE) {
             if (pulse->band_start_error - distance < POINT_BOOST_PROGRESS_RAD)
-                pulse->band_torque_nm = fminf(max_torque_nm, pulse->band_torque_nm + boost_step_nm);
+                pulse->band_torque_nm = fminf(tuning->max_torque_nm, pulse->band_torque_nm + tuning->boost_step_nm);
             pulse->band_start_error = distance;
             pulse->band_pulses = 0;
         }

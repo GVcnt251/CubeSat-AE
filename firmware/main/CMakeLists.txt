@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS 
         "app_main.c"
+        "alignment_buzzer.c"
         "battery.c"
         "camera.c"
         "can_mcp2518fd.c"

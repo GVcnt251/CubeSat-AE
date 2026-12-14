@@ -23,13 +23,28 @@ typedef struct {
 } track_optical_scan_t;
 
 typedef struct {
+    uint64_t lost_since_us;
+    float target_world[3];
+    bool aligned;
+} track_optical_memory_t;
+
+typedef struct {
     uint64_t aligned_since_us, last_update_us;
 } track_optical_unload_t;
+
+typedef struct {
+    float min_torque_nm, nominal_max_torque_nm;
+    float initial_boost_nm, initial_scale, initial_min_torque_nm;
+    float boost_step_nm, max_torque_nm;
+} track_optical_pulse_tuning_t;
 
 #define TRACK_HORIZONTAL_WHEEL_LIMIT_REV_S 100.0f  /* 6000 rpm */
 #define TRACK_POINT_HOLD_RAD (TRACK_RAD_PER_REV / 360.0f)  /* 1 degree */
 #define TRACK_POINT_AXIS_HOLD_RAD (2.0f * TRACK_RAD_PER_REV / 360.0f)
 #define TRACK_POINT_SETTLED_RATE_RAD_S 0.015f  /* approx. 0.86 deg/s */
+#define TRACK_OPTICAL_OCCLUSION_US 3000000u
+bool track_optical_memory_step(track_optical_memory_t *memory, uint64_t now, bool visible,
+                               bool aligned, const float target_world[3]);
 bool track_optical_scan_step(track_optical_scan_t *scan, uint64_t now, bool target_visible,
                              bool can_move, float yaw_rate_rad_s, float wheel_speed_rad_s,
                              cc_out_t *wheel, bool *hold_speed);
@@ -39,8 +54,7 @@ void track_optical_unload_step(track_optical_unload_t *unload, uint64_t now, boo
                                track_horizontal_pulse_t pulses[WHEEL_AXIS_COUNT], cc3_out_t *out);
 float track_horizontal_pulse(track_horizontal_pulse_t *pulse, uint64_t now,
                              uint64_t observation_us, float error, float body_rate,
-                             float min_torque_nm, float nominal_max_torque_nm,
-                             float boost_step_nm, float max_torque_nm);
+                             const track_optical_pulse_tuning_t *tuning);
 #endif
 
 typedef struct {

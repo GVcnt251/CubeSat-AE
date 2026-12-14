@@ -182,7 +182,7 @@ int main(void) {
     assert(sent[3].type == TM_VISION);
     on_event(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
     assert(!s_ip_ok && !s_have_client);
-    handle_tc(TC_PING, 42, NULL, 0); assert(sent_count == 4);
+    handle_tc(TC_PING, 42, NULL, 0, NULL); assert(sent_count == 4);
     puts("PASS: firmware UDP/CRC/ACK, vector3/gain3, legacy TC/TM, STATE3 XYZ/mask, stream config, invalid datagrams, mutexes and Wi-Fi reset");
     return 0;
 }
@@ -207,6 +207,7 @@ def main():
         cfile.write_text(STUBS + '\n' + source + '\n' + TESTS, encoding='utf-8')
         command = [compiler, '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
                    '-Wno-unused-parameter', '-I' + str(ROOT / 'core/include'),
+                   '-I' + str(ROOT / 'firmware/main'),
                    str(cfile), *(str(ROOT / 'core/src' / (name + '.c')) for name in
                    ('cube_core3', 'cc_proto', 'cc_proto3', 'target_detect', 'moteus_proto')),
                    '-lm', '-o', str(exe)]

@@ -12,6 +12,14 @@ menu "Cubo"
         int "Cube UDP port"
         default 5000
 
+    config CUBE_ALIGNMENT_BUZZER
+        bool "Physical alignment buzzer on GPIO44"
+        depends on ESP_CONSOLE_USB_SERIAL_JTAG
+        default y
+        help
+          The buzzer on the three-CAN board is active high. The USB console
+          leaves GPIO44 available for its output instead of using it for UART0 RX.
+
     config CUBE_CAM_LATENCY_MS
         int "Camera latency (ms)"
         default 80

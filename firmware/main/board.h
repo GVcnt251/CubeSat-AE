@@ -9,6 +9,7 @@
 #define PIN_SPI_SCK      7   /* D8  GPIO7 */
 #define PIN_SPI_MISO     8   /* D9  GPIO8 */
 #define PIN_SPI_MOSI     9   /* D10 GPIO9 */
+#define PIN_BUZZER      44   /* GPIO44, active high on the three-CAN board */
 
 #define BAT_DIV_R_TOP    100000.0f
 #define BAT_DIV_R_BOT    13000.0f

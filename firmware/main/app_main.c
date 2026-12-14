@@ -43,7 +43,58 @@ _Static_assert(CUBE_TRACK_LIVE_AXES != 7 || (CONFIG_CUBE_MOTEUS_ID_X && CONFIG_C
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
 static track_horizontal_pulse_t s_horizontal_pulse[WHEEL_AXIS_COUNT];
 static track_optical_scan_t s_optical_scan;
+static track_optical_memory_t s_optical_memory;
+/* Independent of the original wheel-speed latch and short optical occlusion. */
+typedef struct {
+    uint64_t centred_us, away_us;
+    float q[4];
+    bool ready, active;
+} attitude_return_t;
+static attitude_return_t s_return;
+
+static bool attitude_return_step(uint64_t now, bool aligned, const float q[4],
+                                 float error[3])
+{
+    if (aligned) {
+        s_return.away_us = 0;
+        s_return.active = false;
+        if (!s_return.centred_us) s_return.centred_us = now;
+        if (now - s_return.centred_us >= 5000000ULL) s_return.ready = true;
+        if (s_return.ready) memcpy(s_return.q, q, sizeof s_return.q);
+        return false;
+    }
+    s_return.centred_us = 0;
+    if (!s_return.ready) return false;
+    if (!s_return.away_us) s_return.away_us = now;
+    if (now - s_return.away_us >= 15000000ULL) {
+        s_return = (attitude_return_t){0};
+        return false;
+    }
+    float delta[3];
+    cc3_rotation_error(q, s_return.q, delta);
+    /* A 25 degree disturbance crosses this threshold on either axis.
+     * Small displacements stay under the original visual controller. */
+    const float peak = fmaxf(fabsf(delta[WHEEL_AXIS_Y]), fabsf(delta[WHEEL_AXIS_Z]));
+    if (peak >= 10.0f * TRACK_RAD_PER_REV / 360.0f) s_return.active = true;
+    if (!s_return.active) return false;
+    memcpy(error, delta, sizeof delta);
+    return true;
+}
 static track_optical_unload_t s_optical_unload;
+#define TRACK_LIVE_LEASE_US 1200000u
+static const track_optical_pulse_tuning_t s_optical_pulse_tuning[WHEEL_AXIS_COUNT] = {
+    [WHEEL_AXIS_Y] = {
+        .min_torque_nm = 0.020f, .nominal_max_torque_nm = 0.075f, .initial_scale = 1.0f,
+        .boost_step_nm = 0.005f, .max_torque_nm = 0.075f,
+    },
+    [WHEEL_AXIS_Z] = {
+        .min_torque_nm = 0.01575f, .nominal_max_torque_nm = 0.0495f,
+        .initial_boost_nm = 0.018f, .initial_scale = 2.0f, .initial_min_torque_nm = 0.10125f,
+        .boost_step_nm = 0.045f, .max_torque_nm = 0.450f,
+    },
+};
+#else
+#define TRACK_LIVE_LEASE_US 450000u
 #endif
 static uint64_t s_live_lease_until;
 static uint64_t s_live_stop_until;
@@ -414,7 +465,7 @@ bool track_live_request(void)
         g_core.tlm.motor_valid_mask != 7) return false;
     const cc_cmd_t track = {.type = CC_CMD_MODE, .a = CC_MODE_TRACK};
     if (!cc3_command_legacy(&g_core, &track)) return false;
-    s_live_lease_until = now + 450000;
+    s_live_lease_until = now + TRACK_LIVE_LEASE_US;
     s_live_started = false;
     s_recovery = (track_recovery_t){0};
     memset(&s_yaw_cycle, 0, sizeof s_yaw_cycle);
@@ -423,6 +474,8 @@ bool track_live_request(void)
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
     memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
     s_optical_scan = (track_optical_scan_t){0};
+    s_optical_memory = (track_optical_memory_t){0};
+    s_return = (attitude_return_t){0};
     s_optical_unload = (track_optical_unload_t){0};
 #endif
     s_live_drive_us = now;
@@ -442,7 +495,7 @@ bool track_live_keepalive(void)
     if (s_gimbal_test_end) mode = CC_MODE_RATE;
 #endif
     if (g_core.mode != mode || now >= s_live_lease_until) return false;
-    s_live_lease_until = now + 450000;
+    s_live_lease_until = now + (mode == CC_MODE_TRACK ? TRACK_LIVE_LEASE_US : 450000u);
 #ifdef CUBE_BENCH_TRACE
     bench_trace_keepalive(now);
 #endif
@@ -464,6 +517,9 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
         float optical_error[3] = {0};
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
         bool optical_target_visible = false;
+        bool optical_target_aligned = false;
+        bool optical_holding = false;
+        bool returning = false;
         bool optical_scanning = false;
         bool scan_hold_speed = false;
         cc_out_t scan_wheel = {0};
@@ -636,22 +692,41 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
             }
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
             optical_target_visible = visible;
-            if (axis_mask & (1u << WHEEL_AXIS_Y))
-                optical_scanning = track_optical_scan_step(
-                    &s_optical_scan, now, visible,
-                    track_live_camera_fresh(now) && action != TRACK_DAMP && !reason,
-                    g_core.rate[WHEEL_AXIS_Y], wheels[WHEEL_AXIS_Y].vel_rps,
-                    &scan_wheel, &scan_hold_speed);
-            if (!visible) {
-                g_core.trk = optical_scanning ? CC_TRK_SEARCH : CC_TRK_COAST;
-                for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
-                    g_core.tlm.axis[i].trk = g_core.trk;
-            } else if (action == TRACK_POINT) {
+            if (visible && action == TRACK_POINT) {
                 /* Camera vertical offset uses the opposite sign to rotation about Y. */
                 optical_error[WHEEL_AXIS_Y] = g_core.tlm.axis[WHEEL_AXIS_Y].target_err
                     + g_core.aim[WHEEL_AXIS_Y];
                 optical_error[WHEEL_AXIS_Z] = g_core.tlm.axis[WHEEL_AXIS_Z].target_err
                     - g_core.aim[WHEEL_AXIS_Z];
+                optical_target_aligned =
+                    fabsf(optical_error[WHEEL_AXIS_Y]) <= TRACK_POINT_AXIS_HOLD_RAD &&
+                    fabsf(optical_error[WHEEL_AXIS_Z]) <= TRACK_POINT_AXIS_HOLD_RAD;
+            }
+            const bool remembering = track_optical_memory_step(
+                &s_optical_memory, now, visible, optical_target_aligned, g_core.target_world);
+            if (!track_live_camera_fresh(now)) s_return = (attitude_return_t){0};
+            /* Only an ongoing return must settle before handing back to vision. */
+            const bool recovered = optical_target_aligned && (!s_return.active ||
+                (fabsf(g_core.rate[WHEEL_AXIS_Y]) <= TRACK_POINT_SETTLED_RATE_RAD_S &&
+                 fabsf(g_core.rate[WHEEL_AXIS_Z]) <= TRACK_POINT_SETTLED_RATE_RAD_S));
+            returning = !reason && attitude_return_step(now, recovered,
+                                                        g_core.q, optical_error);
+            optical_holding = (remembering || returning) && action != TRACK_DAMP && !reason;
+            if (optical_holding && !returning) {
+                /* The IMU still measures attitude against the saved direction. */
+                track_ray_error(g_core.q, s_optical_memory.target_world, g_core.aim, optical_error);
+            }
+            if (axis_mask & (1u << WHEEL_AXIS_Y)) {
+                optical_scanning = track_optical_scan_step(
+                    &s_optical_scan, now, visible,
+                    !returning && !remembering && track_live_camera_fresh(now) && action != TRACK_DAMP && !reason,
+                    g_core.rate[WHEEL_AXIS_Y], wheels[WHEEL_AXIS_Y].vel_rps,
+                    &scan_wheel, &scan_hold_speed);
+            }
+            if (!visible) {
+                g_core.trk = optical_scanning ? CC_TRK_SEARCH : CC_TRK_COAST;
+                for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i)
+                    g_core.tlm.axis[i].trk = g_core.trk;
             }
 #else
             else if (action == TRACK_SCAN) {
@@ -870,9 +945,14 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                 track_horizontal_pulse_t *pulse = &s_horizontal_pulse[axis];
                 cc_out_t *wheel = &out->axis[axis];
                 const int optical_sign = axis == WHEEL_AXIS_Z ? CUBE_TRACK_Z_SIGN : CUBE_TRACK_HORIZONTAL_SIGN;
-                const float error = s_recovery.previous == TRACK_POINT
-                    ? optical_sign * optical_error[axis] : NAN;
+                /* Quaternion errors already use the gyro frame. */
+                const float error = returning && optical_holding ? optical_error[axis] :
+                    (s_recovery.previous == TRACK_POINT || optical_holding
+                     ? optical_sign * optical_error[axis] : NAN);
                 const float body_rate = g_core.rate[axis];
+                const bool arrest = returning && fabsf(body_rate) > TRACK_POINT_SETTLED_RATE_RAD_S &&
+                    (s_recovery.previous == TRACK_DAMP || fabsf(error) <= TRACK_POINT_AXIS_HOLD_RAD);
+                if (arrest) pulse->braking = true;
                 wheel->enable = 1;
                 if (optical_scanning) {
                     /* Leave Z coasting without a braking impulse. */
@@ -882,26 +962,20 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                     } else {
                         wheel->torque_max_nm = 0.002f;
                     }
-                } else if (track_horizontal_hold_speed(
-                        pulse, now, optical_target_visible, error,
+                } else if (!arrest && track_horizontal_hold_speed(
+                        pulse, now, optical_target_visible || optical_holding, error,
                         &wheels[axis], wheel)) {
                     if (pulse->speed_latched_us) wheel_track_hold_speed(axis, 0.25f);
                 } else {
-                    const float min_torque_nm = axis == WHEEL_AXIS_Z ? 0.035f : 0.020f;
-                    const float nominal_max_torque_nm = axis == WHEEL_AXIS_Z ? 0.110f : 0.075f;
-                    const float boost_step_nm = axis == WHEEL_AXIS_Z ? 0.100f : 0.005f;
-                    const float max_torque_nm = axis == WHEEL_AXIS_Z ? 1.000f : nominal_max_torque_nm;
+                    const track_optical_pulse_tuning_t *tuning = &s_optical_pulse_tuning[axis];
                     torque[axis] = track_horizontal_pulse(
-                        pulse, now, g_core.last_cam, error, body_rate,
-                        min_torque_nm, nominal_max_torque_nm, boost_step_nm, max_torque_nm);
-                    wheel->torque_max_nm = max_torque_nm;
+                        pulse, now, optical_holding ? now : g_core.last_cam, error, body_rate, tuning);
+                    wheel->torque_max_nm = tuning->max_torque_nm;
                 }
             }
             const unsigned pointing_axes = (1u << WHEEL_AXIS_Y) | (1u << WHEEL_AXIS_Z);
             const bool both_in_band = (axis_mask & pointing_axes) == pointing_axes &&
-                                     optical_target_visible && s_recovery.previous == TRACK_POINT &&
-                                     fabsf(optical_error[WHEEL_AXIS_Y]) < TRACK_POINT_AXIS_HOLD_RAD &&
-                                     fabsf(optical_error[WHEEL_AXIS_Z]) < TRACK_POINT_AXIS_HOLD_RAD;
+                                     optical_target_aligned;
             track_optical_unload_step(&s_optical_unload, now, both_in_band, s_horizontal_pulse, out);
             wheel_track_feedforward(torque);
             for (unsigned i = 0; i < WHEEL_AXIS_COUNT; ++i) {
@@ -1201,6 +1275,10 @@ static void control_task(void *arg)
         bench_trace_record(live_now, &g_core, imu_status, w, apply ? out.axis : NULL);
 #endif
 #endif
+#ifdef CONFIG_CUBE_ALIGNMENT_BUZZER
+        alignment_buzzer_update((uint64_t)esp_timer_get_time(),
+                                imu_status == CC_IMU_OK, g_core.mode == CC_MODE_IDLE);
+#endif
 
         CORE_UNLOCK();
 
@@ -1318,6 +1396,9 @@ ESP_ERROR_CHECK(e);
     hÃ¡ o registo do erro, o indicaÃ§Ã£o de leitura a falso, mas a continuaÃ§Ã£o.*/
 
     if (wheel_init() != 0) ESP_LOGE(TAG, "roda indisponÃvel (driver CAN)");
+#ifdef CONFIG_CUBE_ALIGNMENT_BUZZER
+    alignment_buzzer_init();
+#endif
     comms_init();
 
         BaseType_t task_result;

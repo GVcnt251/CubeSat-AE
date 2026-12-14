@@ -15,7 +15,12 @@ static const char *TAG = "camera";
 uint64_t camera_last_frame_us;
 static cc_det_ws_t s_ws;           /* workspace sÃ³ desta tarefa (o do nÃºcleo nÃ£o Ã© usado no firmware) */
 
-typedef enum { CAM_GRAY_FAST, CAM_JPEG_COMPAT, CAM_GRAY_COMPAT, CAM_MODE_COUNT } camera_mode_t;
+typedef enum { CAM_GRAY_FAST, CAM_GRAY_20MHZ, CAM_JPEG_COMPAT, CAM_GRAY_COMPAT, CAM_MODE_COUNT } camera_mode_t;
+
+static bool is_native_half(camera_mode_t mode)
+{
+    return mode == CAM_GRAY_FAST || mode == CAM_GRAY_20MHZ;
+}
 
 /* Seeed XIAO ESP32S3 Sense */
 static camera_config_t cam_cfg(camera_mode_t mode)
@@ -24,9 +29,10 @@ static camera_config_t cam_cfg(camera_mode_t mode)
         .pin_pwdn = -1, .pin_reset = -1, .pin_xclk = 10, .pin_sccb_sda = 40, .pin_sccb_scl = 39,
         .pin_d7 = 48, .pin_d6 = 11, .pin_d5 = 12, .pin_d4 = 14, .pin_d3 = 16, .pin_d2 = 18, .pin_d1 = 17, .pin_d0 = 15,
         .pin_vsync = 38, .pin_href = 47, .pin_pclk = 13,
-        .xclk_freq_hz = 20000000, .ledc_timer = LEDC_TIMER_0, .ledc_channel = LEDC_CHANNEL_0,
+        .xclk_freq_hz = mode == CAM_GRAY_FAST ? 26666666 : 20000000,
+        .ledc_timer = LEDC_TIMER_0, .ledc_channel = LEDC_CHANNEL_0,
         .pixel_format = mode == CAM_JPEG_COMPAT ? PIXFORMAT_JPEG : PIXFORMAT_GRAYSCALE,
-        .frame_size = mode == CAM_GRAY_FAST ? FRAMESIZE_QQVGA : FRAMESIZE_QVGA,
+        .frame_size = is_native_half(mode) ? FRAMESIZE_QQVGA : FRAMESIZE_QVGA,
         .jpeg_quality = 12, .fb_count = 2, .fb_location = CAMERA_FB_IN_PSRAM,
         .grab_mode = CAMERA_GRAB_LATEST,                                       /* sempre a imagem mais recente */
     };
@@ -67,13 +73,13 @@ static camera_mode_t start_camera(camera_mode_t first, uint16_t **rgb, uint8_t *
         }
         camera_config_t config = cam_cfg(mode);
         if (esp_camera_init(&config) == ESP_OK) {
-            if (mode == CAM_GRAY_FAST) {
+            if (is_native_half(mode)) {
                 sensor_t *sensor = esp_camera_sensor_get();
                 /* Retain automatic exposure without the low-frame-rate night extension. */
                 if (sensor && sensor->set_aec2) sensor->set_aec2(sensor, 0);
             }
-            ESP_LOGI(TAG, "Captura %s %s", mode == CAM_JPEG_COMPAT ? "JPEG" : "cinzenta",
-                     mode == CAM_GRAY_FAST ? "160x120" : "320x240");
+            ESP_LOGI(TAG, "Captura %s %s XCLK=%d Hz", mode == CAM_JPEG_COMPAT ? "JPEG" : "cinzenta",
+                     is_native_half(mode) ? "160x120" : "320x240", config.xclk_freq_hz);
             return mode;
         }
         heap_caps_free(*rgb);
@@ -108,8 +114,8 @@ void camera_task(void *arg)
         camera_fb_t *fb = esp_camera_fb_get();
         const uint64_t t0 = (uint64_t)esp_timer_get_time();
         const bool jpeg = mode == CAM_JPEG_COMPAT;
-        const unsigned width = mode == CAM_GRAY_FAST ? JPEG_WORK_W : CC_IMG_W;
-        const unsigned height = mode == CAM_GRAY_FAST ? JPEG_WORK_H : CC_IMG_H;
+        const unsigned width = is_native_half(mode) ? JPEG_WORK_W : CC_IMG_W;
+        const unsigned height = is_native_half(mode) ? JPEG_WORK_H : CC_IMG_H;
         const bool valid = fb && fb->width == width && fb->height == height &&
             (jpeg ? fb->format == PIXFORMAT_JPEG && decode_gray(fb, rgb, gray)
                   : fb->format == PIXFORMAT_GRAYSCALE && fb->len == width * height);
@@ -145,7 +151,7 @@ void camera_task(void *arg)
         const uint64_t t_cap = t0 - latency_us;
 
         const bool half = mode != CAM_GRAY_COMPAT;
-        if (mode == CAM_GRAY_FAST && gray) memcpy(gray, fb->buf, JPEG_WORK_PIXELS);
+        if (is_native_half(mode) && gray) memcpy(gray, fb->buf, JPEG_WORK_PIXELS);
         const uint8_t *pixels = half && gray ? gray : fb->buf;
         cc_det_t det;
         if (half) cc_detect_half(&det_cfg, &s_ws, pixels, &det);
@@ -156,6 +162,9 @@ void camera_task(void *arg)
         CORE_LOCK();
         camera_last_frame_us = (uint64_t)esp_timer_get_time();
         cc3_on_detection(&g_core, t_cap, camera_last_frame_us, &det, &vis);
+#ifdef CONFIG_CUBE_ALIGNMENT_BUZZER
+        alignment_buzzer_detection(camera_last_frame_us, &vis);
+#endif
         CORE_UNLOCK();
 
         if (g_vision_hz) comms_send_vision(&vis, proc_us);

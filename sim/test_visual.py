@@ -22,6 +22,7 @@ class VisualTests(unittest.TestCase):
 
     def test_camera_arrow_meets_target_in_all_views(self):
         widget = Cube3DWidget()
+        widget.optical_target = (0, 0)
         try:
             for yaw in (-180, -30, 0, 45, 179, 360):
                 widget.yaw_deg = widget.target_yaw_deg = yaw
@@ -32,7 +33,7 @@ class VisualTests(unittest.TestCase):
                         widget.cam_azim, widget.cam_elev = az, el
                         np.testing.assert_allclose(widget._project(axis, 340, 280)[-1],
                                                    widget._project(target, 340, 280)[0], atol=1e-10)
-            widget.target_yaw_deg = None
+            widget.optical_target = None
             self.assertIsNone(widget.pointing_geometry()[1])
         finally:
             widget.animation.stop()
