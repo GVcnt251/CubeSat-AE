@@ -185,7 +185,9 @@ python core/tests/test_core3_sil.py
 python sim/test_return25.py
 ```
 
-The return regression runs the live control code with synthetic feedback. It imposes a 25° displacement over one second, releases the model at rest and exercises both signs on Y and Z with and without continuous vision. The eight cases entered the ±2° band with rate below 0.015 rad/s. The test assumes a single-axis inertia of 0.020 kg·m² and ideal torque response. It also checks the five-second timer, speed retention, return timeout and stop paths. These observations cannot establish the four-second physical recovery requirement.
+**Physical bench test.** After the cube held the target for five seconds, the team verified on the suspended hardware that it returned to the target after a 25° disturbance. See the [firmware team's test notes](https://github.com/GVcnt251/CubeSat-AE/releases/tag/team-update-v0.1.0).
+
+**Simulation.** The return regression runs the live control code with synthetic feedback. It imposes a 25° displacement over one second, releases the model at rest and exercises both signs on Y and Z with and without continuous vision. The eight cases entered the ±2° band with rate below 0.015 rad/s. The test assumes a single-axis inertia of 0.020 kg·m² and ideal torque response. It also checks the five-second timer, speed retention, return timeout and stop paths.
 
 ### Course demonstration levels
 
@@ -211,4 +213,4 @@ For each run, record the firmware commit, profile, lighting, initial angle, time
 | Moving target | Follow a slowly moving poster without losing it | Time series of accepted detections, errors and tracking state |
 | Occlusion | Resume autonomously after a 2 s obstruction | Visibility before, during and after the obstruction, with mode transitions |
 
-The table defines acceptance criteria. The five physical results remain to be documented for this build. Earlier observations are in the [problem report](CubeSat_AE_Relatorio_de_Problemas.md) and [test report](docs/RELATORIO_ENSAIOS_CUBESAT.md). Keep the original trace with each reported result.
+The physical 25° test confirmed recovery. The course criterion also requires a measured recovery time below 4 s after an approximately 20° disturbance. That timing result remains to be documented. Earlier observations are in the [problem report](CubeSat_AE_Relatorio_de_Problemas.md) and [test report](docs/RELATORIO_ENSAIOS_CUBESAT.md). Keep the original trace with each reported result.
