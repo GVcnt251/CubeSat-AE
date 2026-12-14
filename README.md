@@ -1,222 +1,214 @@
-# CubeSat v9 — correção da saturação no simulador inicial
+# CubeSat-AE | Vision-guided attitude control
 
-Abre **INICIAR_SIMULACAO.bat**. A versão corrige a acumulação excessiva do integrador durante empurrões, limita a procura alternando o sentido e ativa gestão de momento que usa o atrito físico do gimbal. A interface mostra **Alívio de momento** quando atua. Os limites continuam em 3000 rpm; as rodas não são repostas a zero.
+**Avionics and Spacionics · MSc in Aerospace Engineering · University of Aveiro · 2026/27**
+Course project supervised by Rodolfo Martins
 
-Validado com 32 empurrões de +20° no mesmo sentido (pico 2196 rpm) e com oclusão de 50 s (pico das rodas ~318 rpm, com readquisição). Ver `results/saturation_v9.png`, **VERIFICACAO.md** e **COMO_EXECUTAR.md** para condições, pequenas excursões de alívio e limites do modelo.
+A suspended cube looks for a dark dot on a light poster, turns towards it and tries to keep it in the camera frame. The ESP32-S3 runs the estimator, image processing and controller on board. The ground station sets the reference and records what happened. During autonomous tracking, the operator does not steer the wheels.
 
-```powershell
-python sim/test_saturation.py
-```
+**Bench version** · Three reaction wheels · Optical control on Y and Z · ±2° per axis · Five-second lock before disturbance recovery
 
-O modo Webcam da versão anterior mantém-se em **INICIAR_WEBCAM.bat**, com vídeo a cores, alvo exclusivamente real e botão de centrar. A rotina de alívio é específica do gimbal com atrito; não representa descarregamento de rodas num satélite isolado em órbita.
+[Run the simulator](#run-the-simulator) · [Firmware](#build-the-firmware) · [Seven phases](#seven-development-phases) · [Live tests](#five-live-acceptance-tests) · [TMTC ICD](docs/TMTC_ICD.md)
 
----
+![Ground station in simulation showing the camera, pointing errors, wheel speeds and gimbal](docs/ground-station-simulation.png)
 
-## Histórico da versão anterior
+*Simulation captured during the startup regression. The crosshair marks the measured point. The lower plots show pointing error and commanded versus measured wheel speed.*
 
-# CubeSat v8 — webcam a cores e regresso ao centro
+## Run the simulator
 
-Abre **INICIAR_WEBCAM.bat** para uma sessão só de webcam: nunca aparece um alvo sintético, nem antes de a câmara abrir. O seguimento aguarda pelo ponto real no papel. O vídeo é apresentado a cores, com deteção de uma marca preta em superfície clara.
-
-**CENTRAR NA WEBCAM** comanda as rodas para voltar à direção central e mantê-la. **FIXAR ALVO** retoma o seguimento do papel. Estes comandos não movem o CubeSat por imposição gráfica nem mudam a referência de repouso do gimbal.
-
-Guia: **COMO_EXECUTAR.md**. A cena sintética continua separada em **INICIAR_SIMULACAO.bat**. Os testes de vídeo usam imagens geradas, sem abrir uma webcam pessoal.
-
----
-
-## Histórico da versão anterior
-
-# CubeSat v7 — webcam do computador e papel com ponto preto
-
-Abre **INICIAR_WEBCAM.bat** para usar o papel real. O suporte OpenCV é instalado na primeira utilização, se estiver ausente. O modo sintético continua disponível em **INICIAR_SIMULACAO.bat**. Guia completo: **COMO_EXECUTAR.md**.
-
-A webcam fixa deteta o círculo no vídeo completo. O simulador transforma essa medida para a orientação do CubeSat, calcula os comandos das rodas e mostra uma vista virtual do vídeo. As três rodas, o gimbal e os sensores de atitude continuam simulados. O modelo óptico tem campo de visão configurável, inicialmente aproximado.
+From the repository root, use Python 3 and GCC. On Windows, the build helper also looks for MSYS2 GCC in the standard UCRT64 and MINGW64 directories.
 
 ```powershell
-python -m pip install -r requirements-webcam.txt
-python iniciar_simulacao.py --webcam
-```
-
-Testes sem ligar qualquer webcam: `python sim/test_webcam.py` e `python sim/test_webcam_udp.py`. Usam vídeo gerado localmente, incluindo o percurso completo de controlo e vídeo até à GUI. Não foi utilizada imagem pessoal para os validar.
-
----
-
-## Histórico da versão anterior
-
-# CubeSat v6 — gimbal, gravidade e referência de repouso
-
-Lê **COMO_EXECUTAR.md** para abrir e usar esta versão. A montagem mantém o pivô fixo, inclui gravidade e permite configurar massa/centro de massa nas definições avançadas. O CM começa no pivô por indicação do utilizador; 1 kg é apenas um valor de exemplo.
-
-A animação mostra o gimbal, a vertical, o CM e a orientação inicial tracejada. Debaixo do modelo aparecem roll/pitch/yaw relativos e os ângulos dos planos XY/XZ/YZ, continuamente. A referência inicial é independente da calibração dos sensores.
-
-```powershell
-python iniciar_simulacao.py
-python sim/test_gimbal.py
-```
-
-O núcleo dos controladores continua partilhado. `sim/gimbal.py` calcula carga gravítica e geometria de referência; a dinâmica inercial continua aproximada por eixo. O firmware real de três rodas continua por integrar/validar.
-
----
-
-## Histórico da versão anterior
-
-# CubeSat v5 — Mission Control e simulação de três rodas
-
-A versão atual abre a estação de terra com três rodas e empurrões horizontal/vertical personalizados. Consulta **COMO_EXECUTAR.md** para abrir, usar e conhecer os limites do modelo.
-
-```powershell
+python -m pip install -r requirements.txt
+python compilar_core.py
 python iniciar_simulacao.py
 ```
 
-O ecrã principal apresenta FIXAR ALVO, IDLE, RECALIBRAR, câmara, modelo 3D, erros e resposta das três rodas. Ganhos, pontaria, iluminação e diagnóstico ficam em Definições avançadas. O alvo é fixo e a câmara da demonstração não tem a barra distratora.
+The launcher starts the simulated cube and dashboard on localhost. Wait for calibration, then watch the error and wheel plots as TRACK acquires the point. In simulation, use the disturbance controls to compare the direction of wheel acceleration with the change in attitude. If UDP port 5000 is busy, use `python iniciar_simulacao.py --port 5001`. Both ends of that session use the selected port.
 
-`sim/three_axis.py` implementa três modelos corpo/roda desacoplados e três instâncias do núcleo C. `sim/test_three_axis.py` verifica os novos eixos. Os testes e o firmware originais abaixo continuam a referir-se ao modelo anterior de um eixo; não constituem validação de firmware de três rodas.
+| Session | Entry point | What is real |
+|---|---|---|
+| Synthetic scene | `INICIAR_SIMULACAO.bat` | PC software, simulated sensors, dynamics and wheels |
+| Webcam | Install [webcam dependencies](requirements-webcam.txt), then run `INICIAR_WEBCAM.bat` | Real camera image, simulated cube |
+| Physical cube | `python groundstation/gs_app.py --host <cube-ip> --port 5000` | Onboard sensors, estimator and motor feedback. Replace `<cube-ip>` with the address assigned by the access point. |
 
----
+The desktop launcher builds the scalar C library used by the simulator. The flight-style bench application uses a single three-axis `cc3_t` instance and a separate optical control path. Use [the firmware regression](sim/test_return25.py) to exercise that path on a PC. See [running instructions](COMO_EXECUTAR.md) and [earlier simulator versions](README_HISTORY.md).
 
-## Documentação original do modelo de um eixo
+## How the cube points
 
-# Cubo com rodas de reacção — projecto completo (simulador → firmware)
+Accelerating a wheel transfers angular momentum to the body in the opposite direction. A wheel can keep spinning while the body holds still. The suspension introduces friction and a restoring torque if the centre of mass is offset. These effects matter when interpreting drift and wheel unloading.
 
-Implementação do guião *"A cube that learns to point on its own"* (Avionics and Spacionics, DETI-UA 2026/27):
-controlo de atitude de 1 eixo (guinada) com roda de reacção, guiado por visão.
+The original teaching model uses one yaw wheel with pendular roll and pitch. The three-wheel rig measures X, Y and Z. The optical build uses **Y for vertical image error and Z for horizontal error**. X is monitored. A single dot supplies two pointing errors and leaves rotation around the line of sight unconstrained.
 
-**Regra do guião, cumprida à letra:** o código de controlo é **um só** (`core/`, C portável, sem hardware). O simulador
-corre-o por *ctypes* (SIL) e o firmware ESP-IDF compila exactamente os mesmos ficheiros. Só muda quem fornece os dados.
+```mermaid
+flowchart LR
+    GS["Ground station"] <-->|"Wi-Fi / UDP / TMTC"| NET["comms_task"]
+    subgraph ESP["XIAO ESP32-S3 Sense"]
+        NET <-->|"commands and snapshots"| CORE["cc3_t attitude and target estimate"]
+        CAM["camera_task"] --> DET["Centroid and capture time"]
+        DET --> CORE
+        CAM -->|"preview"| NET
+        IMU["imu.c and battery.c"] --> CTRL["control_task 200 Hz"]
+        CTRL <--> CORE
+        CTRL --> OPT["TRACK and wheel checks"]
+        OPT --> CAN["wheel.c and MCP2518FD"]
+        CAN -->|"feedback"| CTRL
+    end
+    SENSOR["MPU and LIS3MDL"] -->|"I2C"| IMU
+    LENS["OV5640"] --> CAM
+    CAN <-->|"three CAN-FD buses"| MOT["moteus X, Y, Z"]
+    MOT --> BODY["Reaction wheels and suspended body"]
+    BODY --> SENSOR
+    BODY -->|"change in view"| LENS
+```
 
-## Estado real (lê isto primeiro)
+### Board and interfaces
 
-| Parte | Estado |
+Use the [three-CAN board definitions](firmware/main/board.h) to interpret the wiring. The introductory slides assign GPIO2 to the buzzer and GPIO4 to an interrupt. This board uses both for CAN chip selection.
+
+| Device | Interface | Firmware responsibility |
+|---|---|---|
+| XIAO ESP32-S3 Sense | ESP-IDF, FreeRTOS, PSRAM | [Startup](firmware/main/app_main.c) checks NVS, creates the core mutex, initialises devices and checks task creation. |
+| MPU-6050 or MPU-6500 and LIS3MDL | I²C at 100 kHz, SDA 5, SCL 6 | [IMU driver](firmware/main/imu.c) checks identity, maps sensor axes and reports sample availability. The gyro measures rate. Acceleration and valid magnetic readings constrain drift. |
+| OV5640 | Camera interface and PSRAM | [Camera task](firmware/main/camera.c) supports 160×120 grayscale acquisition and compatibility modes. [Detection](core/src/target_detect.c) scores dark connected regions and estimates a centroid. |
+| Three MCP2518FD controllers | SPI at 10 MHz, SCK 7, MISO 8, MOSI 9, CS 2/3/4 | [CAN driver](firmware/main/can_mcp2518fd.c) uses 1 Mbit/s arbitration and 5 Mbit/s data with BRS. Each axis has a separate bus, so each moteus can use ID 1. |
+| Three moteus r4.11 controllers | CAN-FD | [Wheel interface](firmware/main/wheel.c) and [codec](core/src/moteus_proto.c) translate references, check faults and track feedback age per axis. The bench signs are +X, +Y and −Z. |
+| Battery and alignment indicator | ADC1 channel 0 on GPIO1, active-high buzzer on GPIO44 | [Battery driver](firmware/main/battery.c) uses the 100 kΩ / 13 kΩ divider. [Buzzer](firmware/main/alignment_buzzer.c) requires valid IMU data and recent accepted vision when enabled. The bench uses the USB console to free GPIO44. |
+
+### Tasks and timing
+
+| FreeRTOS task | Core / priority | Data flow |
+|---|---|---|
+| `control_task` | 1 / 20 | Every 5 ms, read the IMU, sample the magnetometer every fourth cycle, combine feedback and call `cc3_step_with_imu()`. Apply the selected control path and update the wheels. Record cycle time and missed deadlines. |
+| `comms_task` | 0 / 8 | Validate commands, return acknowledgements and send state at a default 20 Hz. |
+| `camera_task` | 0 / 6 | Acquire and process frames, estimate capture time, submit observations and send previews. Actual frame rate depends on camera mode and lighting. |
+
+The tasks use the same mutex when accessing the shared core. The camera supplies a timestamped direction. The estimator uses attitude history to account for motion during image latency. An unavailable IMU read carries an explicit invalid flag. Reusing an old sample as a new one would corrupt the estimate.
+
+### What happens in TRACK
+
+1. **Entry.** The live request checks IDLE, fresh camera data, valid IMU status and all three motor feedback bits. A manual wheel session prevents entry. The ground station must renew the optical TRACK lease from the same UDP endpoint within 1.2 s.
+2. **Search.** With no target, the Y wheel follows a staged speed profile. The optical scan allows a delay before starting and pauses progression at excessive body rate. The Z axis coasts during the scan.
+3. **Pointing.** Accepted detections provide angular errors relative to the aim. The [optical controller](firmware/main/track_pointing.c) applies corrections on Y and Z. Within **±2° on an axis**, the controller captures that wheel's measured speed. Once both axes have held for 2 s, references above 250 rpm in magnitude gradually decrease by 5 rpm/s towards that floor. The optional sound indicates image alignment, not completion of the hold test.
+4. **Disturbance recovery.** After 5 continuous seconds aligned on both axes, the firmware remembers the attitude and refreshes it while centred. A displacement of at least 10° on Y or Z activates the return. The IMU supplies the direction back to the saved attitude. The test case is ±25°. The return expires 15 s after leaving alignment, and a new TRACK session clears the reference.
+5. **Loss and stop.** A short loss of the dot can use the last optical direction for up to 3 s. Stale camera frames clear the extended return. Invalid IMU status, lost wheel feedback, sustained excessive rate or an expired lease can end TRACK. Wheel feedback must be less than 50 ms old. Check the stop reason and the feedback mask before interpreting a transition to IDLE.
+
+## Ground station and TMTC
+
+[Ground station source](groundstation/gs_app.py) · [Python codec](groundstation/gs_protocol.py) · [Firmware endpoint](firmware/main/comms.c) · [Base ICD](docs/TMTC_ICD.md) · [XYZ extension](core/include/cc_proto3.h)
+
+**Operação** shows the video, target, attitude, link and wheel plots. **FIXAR ALVO** requests TRACK and resets the aim to zero. For an offset, apply **Aplicar pontaria** afterwards. The scalar aim command sets the Z component. **STOP · IDLE** requests termination of active control. **Registar dados em CSV** records the session. The PC alignment sound and the physical buzzer are separate outputs.
+
+The ESP32 joins a Wi-Fi access point as a station. The PC sends a valid command such as PING to UDP port 5000 to establish the telemetry destination. One incoming command occupies one datagram. Image previews may group several outgoing frames.
+
+```text
+A5 5A | payload length | type | sequence | payload (0..240 bytes) | CRC16 LE
+```
+
+The CRC covers length through payload, with polynomial `0x1021` and initial value `0xFFFF`. The ACK carries the command type, sequence and result. An ACK confirms handling of a request. Use subsequent telemetry to verify the response of the cube.
+
+| Traffic | IDs and interpretation |
 |---|---|
-| `core/` — estimador, controlador em cascata, detector do ponto, protocolo, codec moteus | ✅ escrito e **verificado em simulação** (tabela abaixo) |
-| `sim/` — simulador (física, atrito, IMU, magnetómetro, câmara sintética) + testes dos níveis 1–6 | ✅ a correr |
-| `groundstation/` — GUI PyQt5 + CLI + protocolo | ✅ testada contra o cubo virtual (UDP) |
-| `docs/TMTC_ICD.md` | ✅ |
-| `firmware/` — tarefas FreeRTOS, drivers MPU-6050 / LIS3MDL / câmara / Wi-Fi / moteus | ⚠️ **escrito mas nunca compilado nem corrido em hardware** (só verificação sintática em PC com cabeçalhos *stub*) |
-| Driver **MCP2518FD** (SPI→CAN-FD) | ❌ **não implementado** (esqueleto em `firmware/main/can_mcp2518fd.c`); `CONFIG_CUBE_WHEEL_FAKE=y` permite testar o resto sem motor |
-| PIL (firmware num ESP32 real ligado ao simulador) | ❌ não feito |
-| Hardware (nível 6 real: atrito, luz, vibração) | ❌ nada foi medido; os números abaixo são do **simulador** |
+| State and vision | `0x01` scalar state, `0x02` detection, `0x03` preview chunks, `0x08` XYZ state. The XYZ payload contains version, IMU status, motor mask and three 52-byte records. A mask of 7 means X, Y and Z are valid. |
+| Basic commands | `0x80` PING, `0x81` mode, `0x85` aim in degrees, `0x87` streams, `0x88` recalibration. The guarded live build limits ordinary mode requests to IDLE and TRACK. |
+| Bench extensions | `0x8A` TRACK keepalive, `0x8C` manual wheel, `0x8D` stop reason, `0x8E` trace and `0x8F` buzzer. Availability depends on build options. |
 
-## Resultados em SIL (`python sim/run_levels.py`)
+**Protocol caveat.** The draft core header also assigns `0x8A` to `TC_SET_GAIN3`. The live firmware handles that ID as a zero-length keepalive before the generic core dispatcher. Do not rely on three-axis gain updates through that ID in this build. The [bench trace utility](groundstation/bench_trace.py) and CSV logs provide separate evidence for debugging.
 
-Medidos contra a **verdade** do simulador, não contra a estimativa do cubo. O simulador inclui: atrito de Coulomb+viscoso nos
-rolamentos do gimbal, binário/aceleração limitados, ruído e bias do giroscópio com **deriva térmica**, magnetómetro com
-*hard-iron* residual, câmara a 20 fps com ~80 ms de latência, luz variável, sombras em movimento, ruído de imagem, barra
-distractora no poster e empurrões de mão.
+## Build the firmware
 
-| Nível | Teste | Critério | Medido (SIL) | |
-|---|---|---|---|---|
-| 1 | Make it spin | 3000 rpm em <0.5 s, erro <2% | entra em ±2% em 0.40 s; erro estacionário 0.00% | ✅ |
-| 2 | Know where I am | erro <2° e deriva <2°/min | erro máx 0.98°, deriva -0.17°/min (só gyro: erro máx 8.5°, deriva +2.95°/min) | ✅ |
-| 3 | Turn and stop | degrau 45°, assenta em ±1° (3 sementes) | assenta em 1.7s, 1.8s, 1.7s; sobrelevação máx 0.53°; erro final máx 0.48° | ✅ |
-| 4 | See the point | acerta em >98% das frames (erro <2 px) | 100.0% de acertos, 0 falsos positivos, 0/50 com câmara tapada; erro p95 0.07 px (0.02°) | ✅ |
-| 4 | See the point | >=15 frames/s (a confirmar no ESP32-S3 - PIL) | PC: 0.08 ms/frame (máx 0.18 ms); câmara a 20 fps | ✅ |
-| 5 | Point on its own | de 30° a centrar (±2°) em <6 s (4 sementes) | 1.14s, 1.15s, 1.14s, 1.15s | ✅ |
-| 6 | 1 Acquisition | centra (±2°) em <6 s | 1.15 s | ✅ |
-| 6 | 2 Hold | nunca sai de ±2° em 1 min | 65 s a partir do 1.º cruzamento: erro máx 1.97°; regime estacionário (após +2 s) 0.19° | ✅ |
-| 6 | 3 Disturbance | empurrão ~20° -> recupera em <4 s | 1.08 s | ✅ |
-| 6 | 4 Moving target | segue-o sem o perder (3°/s, 24°) | erro máx 2.14°, 0 amostras em SEARCH, erro final 0.13° | ✅ |
-| 6 | 5 Occlusion | 2 s tapada: não entra em pânico e retoma | erro máx 0.04°, 0 amostras em SEARCH, re-lock em 0.09 s | ✅ |
-| 6 | 5b (extra) Occlusion in recovery | empurrão de 20° e câmara tapada 2 s logo a seguir | 0 amostras em SEARCH; volta a ±2° (parcialmente às cegas) em 1.11 s e, 1 s depois, fica com erro máx 0.54° | ✅ |
-
-Gráficos em `results/level1.png … level6.png`. Captura da estação de terra: `results/gs_screenshot.png`.
-
-## Arranque rápido
-
-No Windows, consulta primeiro `COMO_EXECUTAR.md`. Para abrir o simulador e a janela em conjunto:
+Use an ESP-IDF 6.1 terminal with the ESP32-S3 tools installed. Start in a fresh checkout. The default profile simulates the wheels and still expects the embedded board for the sensor and camera interfaces.
 
 ```powershell
-python iniciar_simulacao.py
+cd firmware
+idf.py set-target esp32s3
+idf.py menuconfig
+idf.py build
 ```
 
-Na v3, o lançador espera pelo fim de CALIB e ativa TRACK automaticamente para centrar e manter o alvo. O botão FIXAR ALVO também ativa o controlo. A janela deve indicar Cubo v4. A interface apresenta apenas FIXAR ALVO, IDLE e RECALIBRAR.
+In **Cubo**, configure the local Wi-Fi network and UDP port. Keep credentials in the local configuration. The output is `build/cube.bin`. A successful build establishes that the image links for the target. It does not measure sensor alignment, frame rate or physical stability.
 
+### Reproduce the Y/Z bench build
 
-```bash
-pip install -r requirements.txt
-make -C core                      # MSYS2 MINGW64: gera libcubecore.dll;  Linux/macOS: libcubecore.so
-python sim/test_protocol.py       # C <-> Python: 20 verificações
-python sim/run_levels.py          # critérios dos níveis 1-6  (python sim/run_levels.py 3 6 para só alguns)
+This profile can actuate hardware. It uses [bench defaults](firmware/sdkconfig.track-bench) and the [live build options](firmware/main/CMakeLists.txt). The separate configuration file below prevents a prior simulated-wheel setting from silently taking precedence. Run from `firmware/` in PowerShell.
 
-# estação de terra com o cubo virtual
-python sim/sim_server.py --port 5000 --psi0 -30        # terminal 1
-python groundstation/gs_app.py --port 5000             # terminal 2: IDLE -> TRACK, empurrões, tapar câmara...
-python groundstation/gs_cli.py --port 5000 --mode track --seconds 10   # versão sem Qt
+```powershell
+$bench = @(
+  '-B', 'build/yz',
+  '-DIDF_TARGET=esp32s3',
+  '-DSDKCONFIG=build/yz/sdkconfig',
+  '-DSDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.track-bench',
+  '-DCUBE_TRACK_LIVE=ON',
+  '-DCUBE_TRACK_HORIZONTAL_ONLY=ON',
+  '-DCUBE_TRACK_LIVE_AXES=6',
+  '-DCUBE_TRACK_DARK_TARGET=ON',
+  '-DCUBE_WHEEL_MANUAL=ON',
+  '-DCUBE_BENCH_TRACE=ON'
+)
+idf.py @bench menuconfig
+idf.py @bench build
 ```
 
-## Estrutura
+Check the generated configuration before deployment. The hardware profile disables simulated wheels. The live and manual compile options enable guarded commands even when `CONFIG_CUBE_REAL_WHEEL_READ_ONLY=y`. Keep motor power isolated during programming. With the cube stationary, check boot logs, calibration, IDLE, image updates and wheel diagnostics before a supervised trial. Wi-Fi provides telemetry and commands. This build uses USB for programming.
 
+## Seven development phases
+
+The course brief describes seven firmware phases. Each row points to an implementation and a way to inspect it. A phase can span several commits.
+
+| Phase | Function | Evidence to inspect |
+|---|---|---|
+| 1 · Inertial telemetry | Acquire gyro, acceleration and magnetic readings | [Sensor driver](firmware/main/imu.c), IMU status, attitude and magnetometer validity |
+| 2 · Motor control | Send a wheel reference and read controller state | [Manual wheel handler](firmware/main/manual_wheel.c), [Ground Station controls](groundstation/gs_manual_wheels.py), requested and measured rpm, faults |
+| 3 · Autonomous attitude | Estimate attitude and follow a reference | [Three-axis core](core/src/cube_core3.c), [SIL tests](core/tests/test_core3_sil.py). The optical bench profile restricts direct mode selection. |
+| 4 · Camera acquisition | Timestamp frames and transmit a preview | [Camera task](firmware/main/camera.c), [UDP preview](firmware/main/comms.c), 40×30 preview versus the larger detection image |
+| 5 · Target detection | Estimate the dot position and reject poor detections | [Detector](core/src/target_detect.c), [visual tests](sim/test_visual.py), accepted detections and signed angular errors |
+| 6 · Autonomous centring | Search, correct, hold and recover | [Live control task](firmware/main/app_main.c), [optical controller](firmware/main/track_pointing.c), [return regression](sim/test_return25.py) |
+| 7 · Offset pointing | Place the dot away from centre using a ground reference | [Aim command](groundstation/gs_protocol.py), [core adapter](core/src/cc_proto3.c). Compare the measured angle against the requested offset. |
+
+## Validation and evidence
+
+**Model** tests the physics. **SIL** runs control code against simulated inputs. **PIL** requires a real processor connected to the simulated plant. **HIL** adds real sensor and actuator behaviour. Building or flashing an ESP32 image alone does not establish a PIL or HIL result.
+
+Run the following checks from the repository root with GCC on PATH. The GUI tests can use `$env:QT_QPA_PLATFORM='offscreen'` in PowerShell.
+
+```powershell
+python compilar_core.py
+python sim/test_protocol.py
+python sim/test_startup.py
+python sim/test_dashboard.py
+python sim/test_visual.py
+python sim/test_comms_proto3.py
+python sim/test_can_driver_mock.py
+python sim/test_can_offline.py
+python sim/test_bench_trace.py
+python core/build_core3.py --test
+python core/tests/test_core3_sil.py
+python sim/test_return25.py
 ```
-core/            C portável (SIL e ESP32)
-  include/cube_core.h     API: cc_step / cc_on_mag / cc_on_detection / cc_command / cc_get_tlm
-  src/cube_core.c         estimador (KF 3 estados), cascata de controlo, máquina de seguimento
-  src/target_detect.c     detector do ponto (histograma, componentes ligados, forma, contraste, sub-pixel)
-  src/cc_proto.c          tramas TMTC, CRC, parser; src/moteus_proto.c  tramas CAN-FD do moteus
-sim/             cube_sim.py (mundo), sil.py (ctypes + runner), run_levels.py, test_protocol.py, sim_server.py
-groundstation/   gs_app.py (GUI), gs_cli.py, gs_link.py (UDP/série), gs_protocol.py
-firmware/        projecto ESP-IDF (main/ + components/cube_core -> ../core)
-docs/TMTC_ICD.md
-```
 
-## Como funciona
+The return regression runs the live control code with synthetic feedback. It imposes a 25° displacement over one second, releases the model at rest and exercises both signs on Y and Z with and without continuous vision. The eight cases entered the ±2° band with rate below 0.015 rad/s. The test assumes a single-axis inertia of 0.020 kg·m² and ideal torque response. It also checks the five-second timer, speed retention, return timeout and stop paths. These observations cannot establish the four-second physical recovery requirement.
 
-**Cascata** (slide "shopping list"): `atitude → velocidade angular → velocidade da roda`.
+### Course demonstration levels
 
-1. `ω_ref = sat(k_θ · erro)`, com limite de aceleração da referência.
-2. Malha de velocidade angular PI: `Ω_cmd = −(Kp·e_ω + Ki·∫e_ω)`. Como a roda e o corpo trocam momento angular, um corpo
-   mais pesado que a roda (`J_b/J_w ≈ 16` no simulador) precisa de ΔΩ ≈ 16·Δω; o `Ki` define a largura de banda
-   (`≈ a·Ki/(1+a·Kp)`, `a = J_w/(J_b+J_w)`). Integração condicional (anti-*windup*) e transição sem salto entre modos.
-3. O **moteus** fecha a malha interior de velocidade da roda; o núcleo só envia `Ω_cmd`, limite de binário e de aceleração.
-
-**Percepção** ("a câmara corrige a deriva do IMU, o IMU cobre os intervalos entre frames"): um filtro de Kalman de 3 estados
-`[ψ, bias do giroscópio, ψ_alvo]`. O giroscópio propaga a 200 Hz; o magnetómetro (compensado da inclinação) mede `ψ`; a
-câmara mede `ψ_alvo − ψ`. **A imagem chega ~80 ms atrasada:** o filtro guarda o histórico das últimas 320 ms e calcula a
-inovação contra o estado *no instante da captura*; a correcção é propagada retroactivamente ao histórico para a frame
-seguinte não a contar duas vezes. Medidas fora de ±17° são rejeitadas (5 seguidas ⇒ reinicializa).
-
-**Seguimento** (`CC_MODE_TRACK`): `LOCKED` (medida recente) → `COAST` (alvo perdido <5 s: continua a apontar com o IMU) →
-`SEARCH` (varre a 20°/s). É isto que faz a oclusão de 2 s passar sem "pânico".
-
-**Detector**: fundo = percentil 90 do histograma; limiar = 0.3·fundo; componentes ligados (pilha explícita, sem *malloc*);
-critérios de área, preenchimento (≈π/4), razão de aspecto, anel envolvente limpo e contraste absoluto e relativo;
-centroide sub-pixel. Rejeita a barra distractora e sombras. Nenhuma alocação dinâmica; ~33 kB de *workspace*.
-
-## Pressupostos que tive de assumir (o guião não os define)
-
-* "Centrado" = dentro de ±2° (é o critério do teste *Hold*). O degrau do nível 3 tem de assentar em <5 s (o guião só dá ±1°).
-* O critério do nível 1 está marcado *TBC* no guião; usei-o tal e qual. Para chegar a 3000 rpm em <0.5 s o limite de binário
-  por omissão é 0.20 N·m (8 A com Kt = 8.27/330).
-* Parâmetros do simulador (`SimParams`): J_corpo = 4·10⁻³, J_roda = 2.5·10⁻⁴ kg·m², atrito de Coulomb dos rolamentos
-  1.5·10⁻³ N·m, ponto de 20 px de diâmetro, f = 249 px (deduzido do slide: 83.9 px ↔ 18.6°). **Têm de ser medidos no
-  vosso cubo** — o desempenho real vai depender muito do atrito e do balanceamento.
-* Eixos dos sensores: `IMU_MAP`/`MAG_MAP` em `firmware/main/board.h` assumem o chip a plano com z para cima.
-
-## O que falta fazer / riscos conhecidos
-
-1. **Compilar o firmware** (`idf.py set-target esp32s3 && idf.py menuconfig` (Cubo → Wi-Fi) `&& idf.py build flash monitor`).
-   Verificar versões das APIs do ESP-IDF 5.x e do `esp32-camera` (o *stub* só apanha erros de escrita, não de API).
-2. **Driver MCP2518FD** (SPI→CAN-FD): ver `can_mcp2518fd.c`. Depois pôr `CONFIG_CUBE_WHEEL_FAKE=n` e afinar o PID de
-   velocidade do próprio moteus (`moteus_tool`), `servo.max_position_slip` e o *watchdog*.
-3. **Sinal da roda e dos eixos** (`CONFIG_CUBE_WHEEL_SIGN`, `IMU_MAP`): errado = realimentação positiva. Testar primeiro com o
-   cubo seguro na mão e a roda a baixa velocidade.
-4. **Latência da câmara**: `CONFIG_CUBE_CAM_LATENCY_MS = 80` é um palpite; medir (LED a piscar) e ajustar.
-5. **Tempo do detector no ESP32-S3**: no PC são ~0.1 ms/frame; o critério ≥15 fps tem de ser confirmado no alvo (PIL).
-6. **Magnetómetro**: não há calibração *hard-/soft-iron* (precisa de rodar o cubo 360°), e o motor brushless de 20 A perto
-   do sensor pode inutilizá-lo. Com `use_mag=0` o rumo fica só com giroscópio (+ câmara, no modo TRACK).
-7. **Saturação de momento**: a roda acumula momento (ver nível 6: ±1000 rpm após empurrões). Não há *desaturation*;
-   o atrito do gimbal vai dissipando, mas várias perturbações seguidas podem encostar a roda ao limite (flag `RODA SAT`).
-8. Roll/pitch: só são medidos (compensação do magnetómetro e *flag* de inclinação); **não há amortecimento activo**,
-   como o guião prevê com uma só roda.
-9. Windows/MSYS2: o `Makefile` gera a `.dll` mas só testei em Linux.
-
-## Mapeamento com a "How to start – Sequence" do guião
-
-| Passo do guião | Onde |
+| Level | Measurement requested in the brief |
 |---|---|
-| Datasheets, I²C, CAN-FD | `firmware/main/imu.c`, `core/src/moteus_proto.c` |
-| TMTC ICD | `docs/TMTC_ICD.md` |
-| Firmware: drivers/handlers/aplicações, descrição | `firmware/main/` (tarefas em `app_main.c`) |
-| Mockup + estação de terra com dados simulados | `groundstation/` + `sim/sim_server.py` |
-| Fases 1–3 (IMU/mag → motor → controlo autónomo) | níveis 1–3 em `sim/run_levels.py` |
-| Fases 4–6 (imagem → detecção → centrar o ponto) | `target_detect.c`, níveis 4–5 |
-| Fase 7 (ponto fora do centro por setpoint) | `TC_SET_AIM` / campo "Pontaria" da GUI |
+| 0 · Startup | Running software and a telemetry response |
+| 1 · Wheel response | Provisional target of 3,000 rpm in under 0.5 s with less than 2% error, subject to confirmation |
+| 2 · Attitude estimate | Error below 2° and drift below 2° per minute |
+| 3 · Attitude step | A 45° step settling within ±1° |
+| 4 · Vision | Detection on more than 98% of frames at 15 fps or faster |
+| 5 · Autonomous acquisition | Centre from 30° in under 6 s |
+| 6 · Robustness | Pass all five live tests below |
+
+### Five live acceptance tests
+
+For each run, record the firmware commit, profile, lighting, initial angle, timestamps, both image errors, detection validity, body rate, mode, wheel feedback and stop reason. Use the same time base throughout. Evaluate autonomous runs without manual steering.
+
+| Test | Pass criterion | Evidence required |
+|---|---|---|
+| Acquisition | From 30° off target, centre in under 6 s | Release time and first confirmed entry into the band |
+| Hold | Stay within ±2° for a full minute | Peak absolute error per axis over 60 s and any missing samples |
+| Disturbance | Recover from approximately 20° in under 4 s | Measured displacement and elapsed time to reacquisition |
+| Moving target | Follow a slowly moving poster without losing it | Time series of accepted detections, errors and tracking state |
+| Occlusion | Resume autonomously after a 2 s obstruction | Visibility before, during and after the obstruction, with mode transitions |
+
+The table defines acceptance criteria. The five physical results remain to be documented for this build. Earlier observations are in the [problem report](CubeSat_AE_Relatorio_de_Problemas.md) and [test report](docs/RELATORIO_ENSAIOS_CUBESAT.md). Keep the original trace with each reported result.
