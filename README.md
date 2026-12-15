@@ -92,6 +92,12 @@ The tasks use the same mutex when accessing the shared core. The camera supplies
 4. **Disturbance recovery.** After 5 continuous seconds aligned on both axes, the firmware remembers the attitude and refreshes it while centred. A displacement of at least 10° on Y or Z activates the return. The IMU supplies the direction back to the saved attitude. The test case is ±25°. The return expires 15 s after leaving alignment, and a new TRACK session clears the reference.
 5. **Loss and stop.** A short loss of the dot can use the last optical direction for up to 3 s. Stale camera frames clear the extended return. Invalid IMU status, lost wheel feedback, sustained excessive rate or an expired lease can end TRACK. Wheel feedback must be less than 50 ms old. Check the stop reason and the feedback mask before interpreting a transition to IDLE.
 
+### Fast passes during search
+
+The [firmware](firmware/main/app_main.c) checks the larger absolute Y/Z body rate at the first accepted detection during a scan. At up to 0.120 rad/s (about 6.9°/s), the normal visual controller takes over. For a faster pass, the firmware saves the IMU attitude at or just before the latest accepted exposure. If the dot disappears, it suspends the next scan step and tries to return for up to 3 s. A brief high-speed sighting refreshes that reference. A slow sighting can hand control back to vision even at the edge of the frame.
+
+The braking command during fast acquisition is capped at 0.018 N·m per braking axis. The 6,000 rpm wheel limit, sustained body-rate stop and separate five-second disturbance memory remain in place.
+
 ## Ground station and TMTC
 
 [Ground station source](groundstation/gs_app.py) · [Python codec](groundstation/gs_protocol.py) · [Firmware endpoint](firmware/main/comms.c) · [Base ICD](docs/TMTC_ICD.md) · [XYZ extension](core/include/cc_proto3.h)
@@ -165,6 +171,10 @@ The course brief describes seven firmware phases. Each row points to an implemen
 | 7 · Offset pointing | Place the dot away from centre using a ground reference | [Aim command](groundstation/gs_protocol.py), [core adapter](core/src/cc_proto3.c). Compare the measured angle against the requested offset. |
 
 ## Validation and evidence
+
+[Final report in Portuguese (PDF)](docs/report/CubeSat_AE.pdf) · [LaTeX source](docs/report/latex/CubeSat_AE.tex) · [Bench data and video slots](docs/report/README.md)
+
+**15 December 2026.** The team observed tracking resume after a fast pass on the suspended cube. The [regression test](sim/test_return25.py) also checks braking with recorded body rates, reversal in both directions on Y and Z, slow handover, timeouts and the earlier ±25° cases. The CSV records detections but cannot establish continuous two-axis alignment.
 
 **Model** tests the physics. **SIL** runs control code against simulated inputs. **PIL** requires a real processor connected to the simulated plant. **HIL** adds real sensor and actuator behaviour. Building or flashing an ESP32 image alone does not establish a PIL or HIL result.
 

@@ -1,6 +1,12 @@
 # CubeSat-AE — Incidentes, diagnóstico e limitações dos ensaios de bancada
 
-**Atualizado em 3 de dezembro de 2026.**
+## 15 de dezembro de 2026 — Perda do ponto após um passo
+
+No ensaio A, o ESP32 registou `body_rate` e 71,6°/s no eixo Y à entrada em IDLE. A rotação ainda aumentou depois da ordem de paragem. Nos ciclos imediatamente anteriores, o pedido direto de binário em Y era nulo. O registo desse pedido não mede o binário físico.
+
+A revisão `e40145c` mantém a referência da última imagem aceite durante a travagem. Permite retomar o regresso até 0,120 rad/s quando o excesso de velocidade já terminou. A equipa observou a retoma do seguimento na bancada. Ficam por medir o tempo de recuperação e a permanência na banda em ambos os eixos. Ver a [Secção 7.7 do relatório](docs/report/CubeSat_AE.pdf) e os [dados de bancada](docs/report/README.md).
+
+## Histórico de 3 de dezembro de 2026
 
 O CubeSat consegue receber comandos por Wi-Fi, ler os três controladores moteus, detetar o ponto preto quando este está visível e mover a estrutura no gimbal. Continua por demonstrar o percurso completo em que parte com o ponto fora da imagem, procura autonomamente, encontra-o e fica apontado para ele após parar. Os resultados abaixo referem-se ao equipamento real, salvo indicação de compilação ou simulação.
 

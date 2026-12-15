@@ -1,0 +1,982 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[portuguese]{babel}
+\usepackage[margin=21mm,headheight=15pt]{geometry}
+\usepackage{graphicx,amsmath,booktabs,tabularx,array,enumitem,xcolor,tikz,fancyhdr,hyperref}
+\usetikzlibrary{positioning,arrows.meta,calc}
+
+\definecolor{navy}{HTML}{173047}
+\definecolor{teal}{HTML}{006861}
+\definecolor{muted}{HTML}{495E6D}
+\definecolor{linecolor}{HTML}{B7C7CC}
+\definecolor{panel}{HTML}{EDF5F4}
+\hypersetup{colorlinks,linkcolor=teal,urlcolor=teal,citecolor=teal,
+  pdftitle={CubeSat-AE | Relatório final de descrição do projeto},
+  pdfauthor={Gustavo Vicente, Diogo Martins, Gabriel Henriques, Ricardo Pereira e Guilherme Gonçalves}}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\color{muted} CubeSat-AE}
+\fancyhead[R]{\small\sffamily\color{muted} Aviónica e Espaciónica · 2026/27}
+\fancyfoot[R]{\small\sffamily\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\setcounter{tocdepth}{1}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlength{\emergencystretch}{2em}
+\setlist{nosep,topsep=3pt,leftmargin=*}
+\renewcommand{\arraystretch}{1.13}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\code}[1]{\texttt{\detokenize{#1}}}
+\newcommand{\degval}[1]{\ensuremath{#1^{\circ}}}
+\newcommand{\noteBox}[1]{\par\smallskip\noindent\colorbox{panel}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{\small #1}}\par\smallskip}
+\newcommand{\tabhead}[1]{\textcolor{navy}{\sffamily\bfseries #1}}
+\tikzset{block/.style={draw=linecolor,fill=panel,rounded corners=2pt,
+  align=center,minimum height=10mm,font=\small\sffamily,inner sep=4pt},
+  flow/.style={-{Stealth[length=2mm]},thick,draw=teal},
+  both/.style={{Stealth[length=2mm]}-{Stealth[length=2mm]},thick,draw=teal},
+  linktext/.style={font=\scriptsize\sffamily,text=muted,fill=white,inner sep=2pt}}
+\newcommand{\fase}[1]{\href{https://github.com/GVcnt251/CubeSat-AE/releases/tag/#1}{\code{#1}}}
+\newcommand{\video}[1]{\if\relax\detokenize{#1}\relax\textcolor{muted}{A gravar}\else\href{#1}{Abrir vídeo}\fi}
+\newcommand{\medida}[1]{\if\relax\detokenize{#1}\relax\rule{35mm}{0.35pt}\else #1\fi}
+\begin{document}
+\hypersetup{pageanchor=false}
+\begin{titlepage}
+\sffamily\color{navy}
+{\large\bfseries Universidade de Aveiro\par}
+{\normalsize Departamento de Eletrónica, Telecomunicações e Informática\par
+Mestrado em Engenharia Aeroespacial\par}
+\vspace{24mm}
+{\color{teal}\rule{29mm}{2pt}\par}
+\vspace{8mm}
+{\fontsize{42}{48}\selectfont\bfseries CubeSat-AE\par}
+\vspace{5mm}
+{\LARGE Controlo de atitude com rodas de reação\par e seguimento visual de um alvo\par}
+\vspace{5mm}
+{\large\color{muted} Relatório final de descrição do projeto\par}
+\vspace{16mm}
+{\normalsize\bfseries Elementos do grupo\par}
+\begin{tabular}{@{}l@{\hspace{12mm}}r@{}}
+Gustavo Vicente & 119115\\
+Diogo Martins & 118779\\
+Gabriel Henriques & 118691\\
+Ricardo Pereira & 119325\\
+Guilherme Gonçalves & 119444
+\end{tabular}
+\vfill
+\noindent{\color{linecolor}\rule{\linewidth}{0.6pt}}\par
+\vspace{2mm}
+Aviónica e Espaciónica · Ano letivo 2026/27\par
+Docente Rodolfo Martins\par
+Revisão de 15 de dezembro de 2026
+\end{titlepage}
+\hypersetup{pageanchor=true}
+
+\section*{Resumo}
+Construímos um demonstrador de controlo de atitude. O cubo está suspenso numa estrutura de anéis que o deixa rodar e usa rodas de reação para orientar a câmara para um ponto preto. O comando de seguimento parte da estação de terra. A partir daí, o próprio cubo procura o ponto, mede o desvio em relação à mira e decide como atuar nas rodas.
+
+Em bancada, a captura em cinzento reduziu o processamento de 82 para 13 ms por imagem. A estação recebeu até 18,5 imagens/s. Em 6 de dezembro, o cubo detetou o ponto em movimento, oscilou e perdeu-o. Revimos a travagem e a forma de manter a rotação de cada roda quando o ponto chega à mira.
+
+Na bancada, o cubo retomou o seguimento após uma passagem rápida pelo ponto. Depois de 5 s de alinhamento, também conseguiu regressar após um desvio de $\degval{25}$. Falta medir a recuperação de cerca de $\degval{20}$ em menos de 4 s e comprovar 60 s de retenção a $\pm\degval{2}$. O Anexo~\ref{sec:icd} especifica a comunicação com a estação.
+
+\tableofcontents
+
+\clearpage
+\section{Enunciado do trabalho}
+\label{sec:enunciado}
+\subsection{O que o cubo deve fazer}
+O trabalho consiste em orientar um cubo para um alvo usando o que a câmara vê e o que os sensores medem. O alvo é um ponto preto colocado no campo de visão, ou numa posição que o cubo tem de descobrir ao rodar. Na demonstração, o operador pede \emph{Fixar alvo} na estação de terra. O cubo passa então a decidir a direção de movimento e o momento de travar. A tarefa fica completa quando o ponto entra na tolerância pedida e aí se mantém pelo tempo definido.
+
+O operador também pode pedir uma posição fora do centro. Por exemplo, se pedir $\degval{5}$ à direita e o ponto estiver a $\degval{7}$ à direita, ainda há $\degval{2}$ a corrigir. Na fase 7, a estação envia este desvio ao cubo. Os ensaios físicos documentados usaram a mira central. Falta medir a resposta à referência deslocada no gimbal. \cite{email,guiao,base}
+
+\subsection{Montagem e fronteira do projeto}
+O \emph{gimbal} é o suporte de anéis articulados que permite ao cubo rodar em bancada. Dentro do cubo, três rodas recebem binário dos respetivos motores. Quando um motor acelera a sua roda, aplica ao corpo um binário no sentido contrário. A câmara indica a direção do alvo. O giroscópio permite perceber se o cubo já está a rodar para esse lado e se precisa de travar antes de ultrapassar a mira.
+
+A estação de terra é o programa que corre no computador do operador. Tem três funções durante o ensaio: enviar pedidos ao cubo, mostrar as medições recebidas e permitir que se interrompa a atuação. A imagem usada pelo controlo é tratada no cubo. A imagem mais pequena que aparece no computador serve para o operador acompanhar a experiência.
+
+Desenvolvemos um demonstrador em bancada. O guião começa pelo controlo de um eixo em simulação. No equipamento ligámos as três rodas e usámos duas para corrigir o ponto na imagem. No gimbal, o atrito nos eixos e o desequilíbrio da montagem afetam o movimento. À medida que o cubo muda de inclinação, o peso pode ajudá-lo ou contrariá-lo. Os ensaios permitem estudar estas dificuldades e avaliar a solução nesta montagem. \cite{guiao,primeiros,evolucao}
+
+\subsection{Quando consideramos a tarefa cumprida}
+O alvo visto, o alvo adquirido e a pontaria mantida são resultados diferentes. Para dizer que o alvo foi adquirido, registamos a primeira medição aceite. Para dizer que o cubo apontou, medimos o erro até entrar na tolerância. Para dizer que manteve a pontaria, precisamos do registo contínuo nessa banda. Os critérios e as medições correspondentes constam das Secções~\ref{sec:requisitos} e~\ref{sec:testes}.
+
+\clearpage
+\section{Análise de requisitos}
+\label{sec:requisitos}
+\subsection{Requisitos de funcionamento e desempenho}
+Cada requisito tem uma grandeza observável. Por exemplo, para avaliar uma ordem de rotação do cubo, medimos o ângulo do corpo. A velocidade da roda, por si só, apenas descreve a ação do motor.
+
+\begin{description}[style=nextline]
+\item[Medição de atitude (R1).] O cubo deve medir quanto rodou e a que velocidade. Em simulação, o guião usa um erro de atitude e uma deriva inferiores a $\degval{2}$ e a $\degval{2}$/min, respetivamente. A deriva é o crescimento do erro ao longo do tempo, mesmo sem uma nova rotação correspondente.
+\item[Velocidade da roda (R2).] A meta provisória é que, em menos de 0,5 s, a velocidade medida no motor estabilize com um erro inferior a 2\% em relação ao valor pedido de 3000 rpm.
+\item[Atitude do cubo (R3).] Quando se pede uma rotação de $\degval{45}$, o cubo deve estabilizar com uma tolerância de $\pm\degval{1}$. Para o verificar, mede-se o ângulo de rotação do corpo.
+\item[Visão (R4).] A câmara deve localizar o ponto com mais de 98\% de acertos e processar pelo menos 15 imagens/s. Na simulação, considerou-se acerto uma deteção com menos de dois píxeis de erro em relação à posição conhecida do ponto. Para medir a taxa de acerto em bancada é preciso saber, para cada imagem, se o ponto estava realmente presente e onde estava.
+\item[Centragem (R5a).] Com um desvio inicial de $\degval{30}$, o erro deve entrar na banda de $\pm\degval{2}$ em menos de 6 s. Registamos também a primeira deteção aceite durante a procura.
+\item[Retenção (R5b).] Manter o erro dentro de $\pm\degval{2}$ durante 60 s consecutivos.
+\item[Recuperação (R6a).] Após uma perturbação de cerca de $\degval{20}$, o cubo deve recuperar o alinhamento em menos de 4 s.
+\item[Alvo em movimento (R6b).] Acompanhar um alvo que se desloca lentamente sem perder o seguimento.
+\item[Oclusão (R6c).] Retomar o seguimento depois de o ponto ficar tapado durante 2 s.
+\item[Referência deslocada (R7).] O operador deve poder pedir que o ponto fique numa posição diferente da mira central. O erro usado para avaliar este ensaio é o desvio em relação à posição pedida.
+\item[Comando e telemetria (R8).] A estação deve conseguir enviar um pedido, receber a confirmação e observar no estado seguinte o que o cubo fez. A confirmação de receção tem um significado diferente da execução física.
+\end{description}
+Os critérios vêm do guião. Os tempos internos que determinam a atuação das rodas são escolhas do grupo, explicadas na Secção~\ref{sec:procura} e nas secções seguintes. \cite{guiao,base}
+
+\clearpage
+\subsection{Segurança durante o ensaio (R9)}
+\label{sec:seguranca}
+O risco principal é haver movimento inesperado perto dos anéis ou das rodas. Há ainda risco de colisão do cubo com a montagem, de perda de controlo por falta de dados e de atuação no sentido errado. A preparação do ensaio inclui verificar se o suporte está estável, se o curso previsto está livre e se nada se pode prender nos anéis. Durante a atuação, o operador fica junto ao computador, com o comando \emph{STOP} acessível. Qualquer ajuste manual é feito depois de observar a paragem das rodas e do corpo. Uma intervenção na montagem implica isolar a alimentação.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{34mm}Y Y@{}}
+\toprule \tabhead{Situação de risco} & \tabhead{Proteção aplicada ou prevista} & \tabhead{Como se verifica} \\ \midrule
+Cubo a mover-se perto do operador ou do suporte &
+Manter livre o espaço em torno dos anéis, começar com condições que já tenham sido verificadas e pedir paragem se houver aproximação a um obstáculo. &
+Inspeção do curso antes de atuar. Depois de STOP confirmar o modo, as velocidades das rodas e a imobilização visível.\\
+Perda da ligação ao PC &
+No perfil ótico final, a estação renova a autorização de 60 em 60 ms. Ao fim de 1,2 s sem renovação válida, o cubo termina a atuação em TRACK. &
+A versão anterior registou \code{link} após 450 ms. Medir em separado o tempo até à imobilização física.\\
+Sensor ou roda indisponível &
+Para iniciar TRACK, exige-se IDLE, IMU válida, três rodas disponíveis, imagem com menos de 0,5 s e ausência de comando manual ativo. &
+Comparar a resposta ao pedido com a telemetria. Foram observadas recusas com a roda Y ausente e com a unidade inercial a pedir recalibração.\\
+Rotação excessiva ou sentido errado &
+O programa limita pedidos e vigia as medições. Na montagem é importante verificar cada sentido com atuação curta e acompanhar a resposta do corpo. &
+Foram registados cortes por velocidade angular do corpo num perfil anterior. Falta medir a resposta à última afinação de Z e verificar a paragem nos cenários de bancada ainda em aberto.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\paragraph{Como ler os limites.}
+Os 6000 rpm limitam a velocidade da roda no perfil ótico. O teto de 0,450 N·m limita o binário de correção em Z. Já os $\degval{20}$/s referem-se à rotação do corpo e condicionam a aplicação de impulsos. São parâmetros do programa de bancada. A distância percorrida até parar depende também da velocidade inicial, do atrito e da montagem. \cite{base,incidentes}
+
+\clearpage
+\subsection{Relação entre requisitos e evidência}
+\small
+\begin{tabularx}{\linewidth}{@{}L{9mm}L{37mm}Y Y@{}}
+\toprule \tabhead{ID}&\tabhead{O que se pretende}&\tabhead{Verificação no PC ou pelo estado do sistema}&\tabhead{Validação no cubo real até 15 de dezembro}\\ \midrule
+R1 & Medir atitude e deriva & Comparação com o ângulo conhecido no simulador. & Calibração e recuperação observadas. Exatidão angular por medir com referência independente.\\
+R2 & Responder à velocidade pedida & Ensaio simulado de degrau e verificação das unidades da mensagem. & Retorno das três rodas e atuação observada. Tempos de subida e erro físico por medir.\\
+R3 & Atingir e manter uma atitude & Ensaio simulado de $\degval{45}$ com três realizações de ruído. & A tentativa de rotação de 3 de dezembro terminou por proteção. Assentamento com referência externa por confirmar.\\
+R4 & Encontrar o ponto & Teste com 400 imagens geradas e 50 imagens simuladas com a câmara tapada. & Deteção e cadências registadas em cenas de bancada. Taxa de acerto física em várias condições por medir.\\
+R5a & Centrar a partir de $\degval{30}$ & Tempo de 1,15 s na série de referência. & Retoma após passagem rápida observada. Tempo a partir de $\degval{30}$ por medir.\\
+R5b & Manter durante 60 s & Cerca de 65 s na banda no modelo. & Alinhamento de 5 s antes da perturbação. Falta uma série contínua de 60 s.\\
+R6a & Recuperar após desvio & 1,08 s no modelo de $\degval{20}$. Oito casos de $\degval{25}$ no programa final. & Regresso ao ponto validado a $\degval{25}$. Falta cronometrar o ensaio de $\degval{20}$.\\
+R6b & Seguir um alvo móvel & Seguimento a $\degval{3}$/s no modelo. & Por demonstrar em bancada.\\
+R6c & Retomar após oclusão & Deteção 0,09 s após destapar no modelo. & Falta tapar o ponto durante 2 s e medir a retoma no cubo.\\
+R7 & Alinhar com desvio pedido & Conversão do comando e aplicação da referência verificáveis no programa. & Os ensaios óticos incidiram na mira central. Falta testar o desvio no gimbal.\\
+R8 & Aceitar ordens e enviar medições & Os formatos, unidades e reação a mensagens inválidas foram verificados em PC. & Comunicação, vídeo e estados de roda observados em bancada.\\
+R9 & Conter uma situação anormal & Verificação das condições de autorização, paragem e limites configurados. & Recusa por falta de dados e paragem por expiração observadas. Restam ensaios da paragem mecânica e dos novos limites.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+Por \textbf{verificação} entendemos confirmar que uma função executa a regra definida. A comparação do pedido de paragem com o estado devolvido é um exemplo. Por \textbf{validação} entendemos demonstrar que o cubo cumpre a tarefa nas condições de uso. Para validar a paragem, observamos também as rodas e o corpo até imobilizarem. Esta distinção orienta o capítulo de testes. \cite{guiao,sil,evolucao,base}
+
+
+\clearpage
+\section{Proposta de projeto e planeamento}
+\label{sec:planeamento}
+\subsection{Quatro momentos do trabalho}
+\begin{description}[style=nextline]
+\item[1. Compreender o problema.] Começámos por transformar a demonstração pedida em ações observáveis: ler os sensores, rodar num sentido escolhido, encontrar o ponto e manter a mira. O guião propunha começar pelo controlo de um eixo. Na bancada era necessário descobrir também que roda alterava cada direção na imagem e que sinais correspondiam aos sentidos reais.
+\item[2. Conceber e desenvolver.] Decidimos pôr a correção no cubo para que o tempo de envio do vídeo ao computador não entrasse diretamente na decisão de atuação. Mantivemos na estação os comandos, a supervisão e o registo. O trabalho avançou por blocos: sensores, roda e referência de atitude, câmara, deteção e seguimento. O simulador permitiu experimentar a sequência enquanto se preparava a montagem.
+\item[3. Verificar.] Comparamos valores enviados e recebidos, a unidade de cada grandeza e a resposta a mensagens inválidas. No controlo verificámos primeiro o sentido e a resposta de cada eixo e, no programa, a sucessão das referências de procura. A verificação de gravação por USB confirma a versão carregada, condição necessária para ligar os resultados ao perfil em ensaio.
+\item[4. Validar.] No gimbal, começámos por observar o ponto com o cubo parado. Seguiram-se a aquisição em movimento, a correção e o regresso após uma perturbação de $\degval{25}$. A Secção~\ref{sec:pendentes} identifica as medições que faltam para comparar o desempenho com o guião.
+\end{description}
+
+\subsection{Ordem de integração e critérios de passagem}
+\small
+\begin{tabularx}{\linewidth}{@{}L{36mm}Y Y@{}}
+\toprule \tabhead{Trabalho} & \tabhead{O que permitia avançar} & \tabhead{Como evoluiu}\\ \midrule
+Sensores, motores e atitude &
+Leituras em repouso, resposta de cada roda e sentido de movimento conhecido. &
+Ligação das três rodas. Necessidade de recalibrar o giroscópio e determinar no gimbal a correspondência entre eixo e imagem.\\
+Captura, transmissão e deteção &
+Imagem reconhecível e posição do ponto coerente com a cena. &
+Captura em cinzento e vídeo reduzido. A correção passou a usar uma medida aceite a bordo.\\
+Procura e seguimento &
+Passar de alvo ausente para alvo aceite e reduzir o erro. &
+Procura em Y e correção em Y/Z. Regresso observado após $\degval{25}$ de desvio. A retenção de 60 s ficou por medir.\\
+Pontaria fora da mira &
+Comparar a posição observada com o desvio pedido. &
+Comando previsto na interface. Falta a experiência física com o desvio.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+\paragraph{Marcos do desenvolvimento.}
+As versões abaixo permitem consultar o código de cada etapa. Organizámos as etiquetas no fim do projeto. A data de publicação de cada versão não indica a data de validação em bancada. \cite{base}
+
+{\small\begin{tabularx}{\linewidth}{@{}l Y l@{}}
+\toprule \tabhead{Fase} & \tabhead{Função} & \tabhead{Versão no GitHub}\\ \midrule
+1 & Ler os sensores e enviar medições & \fase{phase-1-imu}\\
+2 & Comandar e observar os motores & \fase{phase-2-motor}\\
+3 & Controlar a atitude & \fase{phase-3-autonomous-control}\\
+4 & Captar imagens & \fase{phase-4-camera}\\
+5 & Localizar o ponto & \fase{phase-5-target-detection}\\
+6 & Procurar e centrar & \fase{phase-6-target-centering}\\
+7 & Definir a posição a partir da estação & \fase{phase-7-offset-pointing}\\
+\bottomrule\end{tabularx}}
+
+\clearpage
+\section{Descrição da equipa}
+A equipa é composta por cinco estudantes do Mestrado em Engenharia Aeroespacial. A tabela reúne as contribuições técnicas identificáveis nas revisões do projeto e nos registos de bancada. \cite{base,primeiros,evolucao,pr25,pr26}
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}L{45mm}L{19mm}Y@{}}
+\toprule \tabhead{Elemento} & \tabhead{N.º} & \tabhead{Trabalho registado}\\ \midrule
+Gustavo Vicente & 119115 & Integração do ESP32-S3 com sensores e três rodas, diagnóstico, ensaios no gimbal e regresso à orientação guardada.\\
+Diogo Martins & 118779 & Desenvolvimento do controlo de três eixos, tratamento da perda e recuperação das medições inerciais e testes do programa de controlo.\\
+Gabriel Henriques & 118691 & Integração da simulação de três eixos, ensaios em simulação e integração das alterações de seguimento e vídeo de bancada.\\
+Ricardo Pereira & 119325 & Ligação CAN aos controladores de motor, adaptação dos telecomandos e da telemetria de três eixos e diagnóstico de atuação em bancada.\\
+Guilherme Gonçalves & 119444 & Desenvolvimento da estação de terra, incluindo a escolha da ligação e a apresentação de vídeo e telemetria ao operador.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\subsection*{Integração entre as áreas}
+A ligação entre controlo e estação exigiu acordo sobre o significado de cada valor. Por exemplo, a referência da roda e a velocidade medida têm ambas a unidade rpm. Os dois números precisam de aparecer com rótulos diferentes para que a equipa consiga perceber se a roda seguiu o pedido. A versão da mensagem teve de conservar o formato anterior onde ainda era usado e acrescentar um estado que mostrasse os três eixos.
+
+Na bancada, a dependência entre áreas tornou-se visível nas recusas de TRACK. A estação conseguia mostrar imagem e receber dados de X e Z, mas faltava a resposta de Y. Só juntando a leitura na estação, o estado recebido do cubo e a condição de entrada no controlo foi possível localizar o impedimento nessa tentativa. O ensaio posterior com as três rodas respondeu a outra questão: faltava recalibrar o sensor inercial.
+
+A revisão de 5 de dezembro integrou vídeo e seguimento. A de 6 de dezembro alterou a procura e a travagem. À fase 7, publicada a 14 de dezembro, seguiu-se a revisão de 15 de dezembro para recuperar o ponto após uma passagem rápida. \cite{pr25,pr26,base,regressao}
+
+\clearpage
+\section{Implementação e justificação do projeto}
+\subsection{Arquitetura e ligações físicas}
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[block,text width=31mm] (sensors) at (0,1.35) {Sensores inerciais\\e magnetómetro};
+\node[block,text width=31mm] (camera) at (0,-0.05) {Câmara OV5640};
+\node[block,text width=31mm] (battery) at (0,-1.45) {Bateria\\Medição de tensão};
+\node[block,text width=45mm,minimum height=29mm] (esp) at (6,0.65) {Placa ESP32-S3\\Medição, decisão e controlo};
+\node[block,text width=45mm] (gs) at (6,-1.8) {Estação de terra\\Comandos e observação};
+\node[block,text width=33mm] (can) at (12,1.35) {Ligação às rodas\\Canais X, Y e Z};
+\node[block,text width=33mm] (wheel) at (12,-0.55) {Controladores moteus\\e rodas de reação};
+\draw[flow] (sensors.east) -- node[linktext,above]{I²C} (esp.west |- sensors.east);
+\draw[flow] (camera.east) -- node[linktext,above]{Imagem} (esp.west |- camera.east);
+\draw[flow] (battery.east) -| node[linktext,pos=0.25,above]{Tensão} ($(esp.south west)+(0.32,0)$);
+\draw[both] (esp.east |- can.west) -- node[linktext,above]{SPI} (can.west);
+\draw[both] (can) -- node[linktext,right]{CAN-FD} (wheel);
+\draw[both] (esp.south) -- node[linktext,right]{Wi-Fi} (gs.north);
+\end{tikzpicture}
+\caption{Percurso de dados entre o cubo, as rodas e o computador. A seta da bateria representa a medição de tensão.}
+\end{figure}
+
+\begin{description}[style=nextline]
+\item[Sensores na placa.] A unidade de medição inercial (IMU) integra giroscópio e acelerómetro. O programa reconhece o MPU-6050 e o MPU-6500. O ESP32-S3 lê a IMU e o magnetómetro LIS3MDL pela ligação I²C. Os sensores têm endereços diferentes e partilham as linhas de dados e de relógio. O controlo pede uma leitura do magnetómetro a cada quatro ciclos, nominalmente 50 vezes por segundo.
+\item[Comunicação com os motores.] Os controladores moteus recebem o pedido de velocidade ou de binário e devolvem medições e avisos. Entre a placa e os circuitos ligados às rodas usa-se SPI, uma ligação série curta com seleção de canal. A partir destes circuitos, CAN-FD é o meio de enviar mensagens aos motores e receber as respostas. Ter retorno por eixo permite distinguir uma falha de Y de uma falha de comunicação com todo o cubo.
+\item[Câmara e bateria.] A câmara entrega a imagem à placa. A tensão da bateria passa por um divisor resistivo para ser lida na entrada analógica dentro da sua gama. Essa leitura permite acompanhar a alimentação durante o ensaio.
+\item[Computador.] O Wi-Fi transporta pedidos e medições entre a estação e o cubo. O cabo USB foi usado para gravar a versão e observar o arranque. A correção a bordo evita que a ligação de vídeo dite o instante em que o cubo reage.
+\end{description}
+Os nomes dos circuitos, as ligações dos motores e os formatos de mensagem estão no Anexo~\ref{sec:icd}. \cite{email,base,evolucao}
+
+\clearpage
+\subsection{Como se organiza o programa do ESP32-S3}
+A placa tem dois núcleos de processamento. Reservámos um para o controlo, que precisa de ler o giroscópio e calcular a ação nas rodas mesmo quando a câmara ainda está a preparar a imagem seguinte. O outro trata da câmara e da ligação à estação. \cite{base}
+
+\begin{figure}[h!]\centering
+\begin{tikzpicture}
+\node[block,text width=41mm] (a) at (0,0) {Estação de terra\\Wi-Fi e UDP};
+\node[block,text width=41mm] (b) at (5.5,0) {IMU e magnetómetro\\I²C};
+\node[block,text width=41mm] (c) at (11,0) {Câmara\\imagem em cinzento};
+\node[block,text width=41mm] (d) at (0,-1.85) {\textbf{Comunicações}\\\code{comms_task}};
+\node[block,text width=41mm] (e) at (5.5,-1.85) {\textbf{Controlo}\\\code{control_task}};
+\node[block,text width=41mm] (f) at (11,-1.85) {\textbf{Visão}\\\code{camera_task}};
+\node[block,text width=151mm] (g) at (5.5,-3.8) {\textbf{Dados partilhados do cubo}\\Modo, orientação, posição do ponto, referência pedida e medições das rodas};
+\node[block,text width=85mm] (h) at (5.5,-5.7) {Interface das rodas e canais CAN-FD\\Comandos e respostas dos motores X, Y e Z};
+\draw[both] (a)--(d);\draw[flow] (b)--(e);\draw[flow] (c)--(f);
+\draw[both] (d)--(d |- g.north);\draw[both] (e)--(g);\draw[flow] (f)--(f |- g.north);
+\draw[both] (g)--(h);
+\end{tikzpicture}
+\caption{Percurso da informação. A tarefa de controlo é responsável por trocar comandos e medições com as rodas. As setas duplas indicam troca nos dois sentidos.}
+\end{figure}
+
+\begin{tabularx}{\linewidth}{@{}L{31mm}L{36mm}Y@{}}
+\toprule \tabhead{Tarefa} & \tabhead{Ritmo previsto} & \tabhead{O que faz em cada passagem}\\ \midrule
+Controlo & 200 Hz, núcleo 1 & Lê a IMU, atualiza a orientação, calcula a correção e troca dados com os motores.\\
+Visão & Cerca de 20 imagens/s, núcleo 0 & Analisa cada imagem, verifica o ponto e comunica a sua posição e o instante da captura.\\
+Comunicações & Espera de 5 ms entre ciclos, núcleo 0 & Lê pedidos, verifica o formato e envia confirmações, medições e imagens.\\
+\bottomrule
+\end{tabularx}
+
+\paragraph{Quem lê e quem decide.}
+Os módulos de acesso ao equipamento (\emph{drivers}) leem os sensores e trocam mensagens com os motores. As rotinas de tratamento verificam se os dados podem ser usados. Por exemplo, uma resposta de motor incompleta não renova a validade da medição. O controlo decide o que fazer com os valores aceites.
+
+\paragraph{Como evitamos leituras a meio de uma atualização.}
+As tarefas partilham a mesma descrição do cubo. Um mecanismo de exclusão mútua, chamado \emph{mutex}, dá acesso a uma tarefa de cada vez durante a atualização. Assim, a estação pode ler um conjunto coerente de medições. Os 200 Hz são a frequência pedida. Os registos de duração e de atrasos permitem verificar se a placa a consegue manter.
+\clearpage
+\subsection{Como se mede a atitude e se move o cubo}
+\label{sec:atitude}
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[node distance=5.8mm]
+\node[block,text width=24mm] (a) {Sensores\\e câmara};
+\node[block,text width=25mm,right=of a] (b) {Orientação\\e direção do ponto};
+\node[block,text width=26mm,right=of b] (c) {Desvio da\\posição pedida};
+\node[block,text width=26mm,right=of c] (d) {Decisão\\de atuação};
+\node[block,text width=27mm,right=of d] (e) {Rodas\\e corpo do cubo};
+\foreach \n/\m in {a/b,b/c,c/d,d/e} {\draw[flow] (\n) -- (\m);}
+\draw[flow] (e.south) -- ++(0,-0.66) -| node[linktext,pos=.25,below]{os sensores voltam a medir depois da atuação} (a.south);
+\end{tikzpicture}
+\caption{Ciclo de controlo. A atuação altera a posição que será medida no ciclo seguinte.}
+\end{figure}
+
+\paragraph{Medir a orientação.}
+A atitude é a orientação do cubo. Mede-se velocidade angular com o giroscópio. Partindo de uma orientação conhecida, somar as pequenas rotações dá uma estimativa de quanto o cubo mudou de atitude. Um erro constante do giroscópio iria acumular-se nesse cálculo. Por isso, deixamos o cubo parado no arranque, para medir e compensar a leitura residual. O acelerómetro ajuda a estimar a inclinação pelo sentido da gravidade quando o cubo está estável, e o magnetómetro dá uma referência de direção quando a sua leitura é válida. O programa preserva a orientação no instante da captura, porque a imagem só chega ao controlo depois de algum tempo.
+
+\paragraph{Atuar através das rodas.}
+Consideremos uma roda e o corpo do cubo a rodar em torno do mesmo eixo. Se o binário externo for desprezável, o momento angular total conserva-se. Escrevendo as duas velocidades em relação a um referencial fixo, obtemos
+\[
+  I_{\mathrm{c}}\omega_{\mathrm{c}}+I_{\mathrm{r}}\omega_{\mathrm{r}}=\mathrm{constante},
+  \qquad I_{\mathrm{c}}\Delta\omega_{\mathrm{c}}=-I_{\mathrm{r}}\Delta\omega_{\mathrm{r}} .
+\]
+Os símbolos $I_{\mathrm{c}}$ e $I_{\mathrm{r}}$ representam os momentos de inércia do corpo sem essa roda e da roda. As velocidades angulares são $\omega_{\mathrm{c}}$ e $\omega_{\mathrm{r}}$. O motor exerce binários opostos, $\tau_{\mathrm{c}}=-\tau_{\mathrm{r}}$. Ao acelerar a roda, o corpo tende a rodar no sentido contrário.
+
+Uma roda pode manter a velocidade com o corpo praticamente parado. Travá-la de repente transfere momento angular para o corpo e pode afastar a câmara da mira. Se a roda atingir o limite de velocidade, fica sem margem para acelerar nesse sentido. É a saturação. Na bancada, o atrito dos anéis e o peso de uma montagem desequilibrada também exercem binários. A equação ideal explica o sentido da reação. A resposta real depende desses efeitos.
+
+\paragraph{Decidir e medir de novo.}
+No controlo de atitude, o desvio angular determina a velocidade desejada do corpo. A diferença entre essa velocidade e a medida pelo giroscópio orienta a ação na roda. No seguimento ótico, a câmara indica a direção a corrigir. Entre imagens, o giroscópio indica se o cubo se aproxima da mira ou se começa a afastar-se. \cite{base,sil,evolucao}
+
+
+\clearpage
+\subsection{Da imagem à indicação de erro}
+\label{sec:visao}
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[x=0.82cm,y=0.60cm]
+\draw[draw=linecolor,fill=panel] (-4.2,-2.8) rectangle (4.2,2.8);
+\draw[teal] (-0.23,0) -- (0.23,0) (0,-0.30) -- (0,0.30);
+\fill[navy] (-2.4,1.35) circle[radius=0.12cm];
+\draw[dashed,draw=muted] (-2.4,1.35) -- (-2.4,0) -- (0,0);
+\draw[flow] (0,-0.55) -- (-2.4,-0.55) node[midway,below=2pt,linktext]{desvio horizontal};
+\draw[flow] (-2.95,0) -- (-2.95,1.35) node[midway,left,linktext]{desvio vertical};
+\node[linktext,above=3pt] at (-2.4,1.35) {ponto};
+\node[linktext,right=4pt] at (0,0) {mira};
+\end{tikzpicture}
+\caption{Exemplo esquemático de um ponto acima e à esquerda da mira. As duas componentes do erro são tratadas separadamente.}
+\end{figure}
+
+A deteção procura uma zona escura em relação à sua vizinhança. A forma, a dimensão e o contraste ajudam a distinguir o ponto de uma sombra ou de outra marca. Quando encontra um candidato, o programa calcula o centro da região. A distância em píxeis ao centro da imagem é convertida em ângulo usando a geometria da câmara. Para atuar, o seguimento usa uma medição aceite. O facto de existir um candidato só indica que se encontrou uma região que vale a pena avaliar.
+
+\paragraph{Dos píxeis aos graus.}
+O programa expressa a posição numa grelha de 320×240, mesmo quando analisa uma imagem de 160×120. Para essa imagem reduzida, uma coordenada horizontal $u'$ passa a $u=2u'+0{,}5$. Na grelha de referência, o centro é $(159{,}5\,;\,119{,}5)$ e a distância focal usada pelo programa é 249 píxeis nos dois eixos. \cite{base}
+\[
+ \theta_{\mathrm{x}}=\arctan\!((u-159{,}5)/249),\qquad
+ \theta_{\mathrm{y}}=\arctan\!((v-119{,}5)/249).
+\]
+Por exemplo, um ponto 25 píxeis à direita do centro nessa grelha dá $\arctan(25/249)\simeq\degval{5{,}73}$. É um exemplo de cálculo. Para verificar a precisão da câmara é preciso comparar o resultado com um ângulo conhecido na montagem.
+\paragraph{Porquê usar dois tamanhos de imagem.}
+A câmara passou a fornecer imagens em cinzento de 160×120 diretamente ao cubo. O ponto distingue-se sobretudo pela diferença de intensidade em relação ao fundo. Nesta montagem, bastava medir essa diferença e a informação de cor acrescentava pouco à deteção. A captura em cinzento também retirou a descodificação JPEG do percurso mais frequente. A estação recebe uma pré-visualização de 40×30. A sua função é permitir acompanhar a posição do ponto com menos dados a atravessar a rede.
+
+A posição do ponto e a pré-visualização viajam separadamente. No dia 6, o intervalo típico de 51 ms entre imagens a bordo correspondeu a cerca de 20 imagens/s. O computador recebeu cerca de 16,2 medições/s na série de visão. Estas duas taxas descrevem etapas diferentes. \cite{evolucao,pr25}
+
+\clearpage
+\subsection{Procura quando o alvo está fora de vista}
+\label{sec:procura}
+Nos ensaios com uma roda de cada vez, a equipa identificou o canal Y para a procura. Durante a correção, Y atua sobre o erro vertical da imagem e Z sobre o horizontal. A roda X continua a comunicar com o cubo. Os nomes dos canais referem-se à montagem e evitam confundir os eixos do sensor com as coordenadas da imagem.
+
+\begin{figure}[h!]
+\centering
+\begin{tikzpicture}[x=1.38cm,y=1.16cm]
+\draw[flow] (0,0) -- (8.5,0) node[below,linktext]{tempo};
+\draw[flow] (0,0) -- (0,3.8) node[above right,linktext]{velocidade pedida à roda Y (rpm)};
+\foreach \y/\rpm in {3/3000,2.25/2250,1.5/1500,0.75/750}
+  {\draw[dashed,draw=linecolor] (0,\y) -- (7.9,\y); \node[anchor=east,font=\small] at (-0.10,\y) {\rpm};}
+\draw[very thick,teal] (0.18,0.06) -- (3,3) -- (3.8,3) -- (3.8,2.625) -- (4.35,2.625) -- (4.35,2.25) -- (4.9,2.25) -- (4.9,1.875) -- (5.45,1.875) -- (5.45,1.5) -- (6,1.5) -- (6,1.125) -- (6.55,1.125) -- (6.55,0.75) -- (7.1,0.75) -- (7.1,0.375) -- (7.65,0.375) -- (7.65,0) -- (7.9,0);
+\node[linktext,rotate=34] at (1.55,1.70) {subida a 75 rpm/s};
+\node[linktext] at (3.50,3.39) {patamar};
+\draw[flow] (6.85,2.65) node[above,linktext]{375 rpm por degrau} -- (6,1.37);
+\end{tikzpicture}
+\caption{Referência da roda Y na fase 7 se o alvo continuar ausente. O eixo do tempo é esquemático. A velocidade real da roda depende da resposta do motor.}
+\end{figure}
+
+Após 0,6 s sem alvo, com imagens recentes e autorização para atuar, Y inicia a procura. A referência sobe a 75 rpm/s até 3000 rpm, acompanhando a velocidade medida. A descida tem oito degraus de 375 rpm até zero, com intervalos nominais de 1,5 s. A roda Z fica livre durante a procura. Se o corpo rodar demasiado depressa, o programa suspende o avanço da sequência.
+
+\paragraph{Porquê programar a descida por tempo.}
+A roda oscilava entre 2961 e 2973 rpm para um pedido de 3000 rpm. Por isso, a descida usa intervalos fixos. Ao reconhecer o ponto, o programa interrompe a sequência e usa a velocidade angular do corpo para escolher a resposta. \cite{evolucao,base}
+
+\paragraph{Quando o ponto desaparece por instantes.}
+Se a primeira deteção surgir com velocidade até $\degval{6,9}$/s em ambos os eixos, o controlo visual atua diretamente. Acima desse limiar, guarda-se a orientação da última imagem aceite. Se o ponto sair da imagem, o programa suspende o passo seguinte e tenta regressar durante até 3 s. A Secção~\ref{sec:passagem} descreve o ensaio. A memória de um ponto já centrado também cobre até 3 s de oclusão, desde que a câmara continue a enviar imagens.
+
+\paragraph{Escolha dos limites.}
+O pico de 3000 rpm fixa a amplitude do pedido de procura. Os 6000 rpm limitam a roda no seguimento ótico. São decisões de afinação com funções diferentes. A margem entre elas permite novas correções. Não medimos qual o pico que minimiza o tempo de procura no gimbal.
+
+\clearpage
+\subsection{Correção, travagem e manutenção}
+Quando o ponto é aceite, Y corrige o erro vertical da imagem e Z corrige o horizontal. Cada eixo recebe um impulso, ou seja, um pedido de binário durante um curto intervalo. Entre impulsos, é possível voltar a medir a posição do ponto e perceber qual foi o efeito do movimento. O sinal de atuação foi ajustado na montagem, dado que a roda e o corpo reagem em sentidos opostos.
+
+\paragraph{Travar antes de passar a mira.}
+O erro da imagem diz onde está o ponto. A leitura do giroscópio permite perceber se já vamos em direção a ele. Se o corpo já se aproxima, um novo impulso para o mesmo lado pode aumentar a velocidade e levar a ultrapassar o centro. Por isso, o controlo pode travar antes de chegar à mira. O cálculo considera a velocidade de aproximação e dá margem para o atraso da imagem. Uma travagem iniciada pode continuar após passar o centro. O valor de $\degval{20}$/s é o limite de velocidade angular do corpo usado para decidir sobre os impulsos. \cite{evolucao,pr26}
+
+\paragraph{Reforçar quando os impulsos produzem pouco avanço.}
+Entre $\degval{2}$ e $\degval{4}$ num eixo, aplicam-se grupos de quatro impulsos completos com a mesma duração e binário. Compara-se o erro antes e depois do grupo, usando uma medição posterior à pausa. Se o erro diminuir menos de $\degval{0{,}15}$, o grupo seguinte recebe mais binário. O reforço permite começar com pedidos mais baixos perto da mira e aumentá-los quando o movimento observado é insuficiente.
+
+\small
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}L{53mm}Y Y@{}}
+\toprule \tabhead{Parâmetro do perfil final} & \tabhead{Roda Y} & \tabhead{Roda Z}\\ \midrule
+Aumento por grupo insuficiente & 0,005 N·m & 0,045 N·m\\
+Limite de binário neste reforço & 0,075 N·m & 0,450 N·m\\
+Limite de velocidade da roda & 6000 rpm & 6000 rpm\\
+\bottomrule
+\end{tabularx}
+\end{center}
+\normalsize
+Em 6 de dezembro, o teto de reforço em Z era 1,0 N·m. Na fase 7 é 0,450 N·m. A tabela indica até onde pode subir o pedido. Para conhecer o binário efetivamente aplicado, é preciso ler a resposta do motor. \cite{pr26,base}
+
+\paragraph{Manter a rotação e recuperar margem.}
+Quando o erro de um eixo é igual ou inferior a $\degval{2}$, guarda-se a velocidade medida da roda, incluindo o sentido. O outro eixo pode continuar a corrigir. Esta escolha evita travar de repente uma roda que contribuiu para a aproximação. Após 2 s consecutivos com ambos os eixos na banda, as referências podem descer a 5 rpm/s até 250 rpm em módulo. Uma roda que já esteja abaixo desse piso conserva a referência. Esta descida procura libertar margem de velocidade para futuras correções. Se o alvo se perder ou um eixo sair da banda, a contagem recomeça. A descida lenta está verificada em PC. Os seus efeitos na retenção física estão por medir. \cite{base,regressao}
+
+\noteBox{\textbf{Porque há dois tempos de espera.} Os 2 s evitam reduzir a rotação numa passagem breve pela mira. Os 5 s exigem um alinhamento mais prolongado antes de guardar uma orientação de regresso. São escolhas de afinação. O ensaio de $\degval{25}$ mostra que a sequência funcionou nessa situação. Não comparámos diferentes tempos em condições idênticas.}
+\clearpage
+\subsection{Estação de terra e comunicação durante o ensaio}
+\label{sec:operacao}
+\begin{figure}[h!]\centering
+\IfFileExists{figuras/estacao-udp.png}{%
+\includegraphics[width=\linewidth,height=95mm,keepaspectratio]{figuras/estacao-udp.png}
+\caption{Estação de terra ligada ao cubo por UDP. A captura mostra um instante do ensaio. A duração do alinhamento é avaliada pelo registo temporal.}}{%
+\includegraphics[width=\linewidth,height=95mm,keepaspectratio]{figuras/estacao.png}
+\caption{Interface da estação de terra em \textbf{simulação}. A imagem da câmara é virtual e os valores apresentados pertencem ao modelo.}}
+\end{figure}
+
+
+
+
+
+
+
+
+
+
+À esquerda, o operador seleciona o ambiente e pede \emph{Fixar alvo}. O painel da direita mostra a deteção. Os gráficos inferiores permitem comparar os erros da imagem com as velocidades medidas e pedidas. Na barra superior ficam o estado das rodas e a ordem de paragem. A estação envia telecomandos e recebe telemetria pelo protocolo TMTC descrito no Anexo~\ref{sec:icd}.
+
+\paragraph{Porquê renovar a autorização.}
+Em Wi-Fi usamos UDP, que pode perder mensagens. Ao pedir \emph{Fixar alvo}, a estação envia logo uma renovação e repete-a a cada 60 ms. No perfil ótico da fase 7 o cubo aceita até 1,2 s sem renovação. Esse intervalo equivale a 20 períodos de envio e permite perder várias mensagens seguidas. Em contrapartida, o cubo demora mais a reconhecer uma ligação perdida do que na versão anterior. Se a primeira confirmação se perder, a estação reconhece a confirmação de uma renovação. A placa lê até oito pedidos seguidos antes do lote seguinte de telemetria, para reduzir a espera dos comandos.
+
+\paragraph{O que ler no ecrã.}
+A indicação \emph{Apontado} e o som da estação assinalam uma deteção com erro até $\degval{2}$ em cada direção relativamente ao centro da imagem. O avisador opcional do cubo exige ainda uma leitura inercial válida e uma deteção recente. Se o operador pedir uma posição fora do centro, avalia-se o erro em relação a essa posição. O som, por si só, não mede a retenção.
+
+\paragraph{Preparação.}
+Confirmar o endereço do cubo, a calibração, a imagem e a resposta dos três motores. Na indicação de disponibilidade, X vale 1, Y vale 2 e Z vale 4. A soma 7 indica que as três rodas responderam. \cite{base}
+
+
+\clearpage
+\section{Dificuldades e desvios}
+\subsection{Ligação, sensores e arranque}
+\textbf{Ligação interrompida ou ausente.} A estação chegou a não conseguir ligar ao cubo. Identificámos duas condições em tentativas diferentes: o simulador ocupava a porta de comunicação e, após uma reconexão, o cubo recebeu outro endereço IP. Fechar o simulador e atualizar o endereço recuperou a comunicação. Num episódio em que imagem e telemetria desapareceram ao mesmo tempo, o registo disponível não permite localizar a interrupção.
+
+\textbf{Imagem ausente com o cubo ainda em ligação.} A estação recebia o estado de espera, mas não recebia imagens nem medições visuais. Verificou-se a configuração de envio e reiniciou-se o cubo. Depois chegaram 28 imagens e 37 medições de visão em cerca de 6,3 s. A recuperação do fluxo confirmou que a ligação computador--cubo funcionava nessa tentativa. O motivo que impediu o início da captura ficou por determinar.
+
+\textbf{Comando de seguimento recusado com vídeo.} Em 42 leituras, X e Z respondiam e Y estava ausente. Isso explicava a recusa: TRACK exige retorno dos três controladores. A leitura por eixo permitiu localizar a condição na roda Y. Os dados não permitiram distinguir uma interrupção na comunicação de um problema na alimentação. Y voltou a responder numa tentativa posterior.
+
+\textbf{Seguimento ainda recusado com três rodas.} O ecrã já mostrava IDLE e resposta das rodas. A indicação específica da unidade inercial mostrava que faltava recalibrar. Após a recalibração em repouso, voltou a ficar operacional. Em 4 de dezembro, já se tinha observado Y a indicar $-1{,}34^\circ$/s com o cubo parado. Após recalibração a leitura passou para $+0{,}007^\circ$/s. O valor da taxa angular em repouso dá uma verificação mais direta da calibração do que olhar apenas para o modo.
+
+\textbf{O seguimento terminava durante a operação.} Num ensaio anterior, o motivo \code{link} indicou 450 ms sem renovação aceite. Demos prioridade aos comandos e antecipámos a primeira renovação. O perfil ótico final admite 1,2 s. Noutra tentativa, o cubo passou para IDLE ao detetar o ponto. Sem o motivo de paragem dessa tentativa, a causa ficou por determinar. A estação pode agora pedir o último motivo ao cubo. \cite{primeiros,evolucao,base}
+
+\clearpage
+\subsection{Efeitos da montagem e imagem insuficiente}
+\textbf{A roda acelerava sem a rotação do corpo esperada.} A tentativa de volta em guinada de 3 de dezembro terminou após 54,2 s por velocidade angular do corpo, com $-0{,}87^\circ$ acumulados na medição usada. A rotação da roda, por si só, não explicava o movimento do gimbal. Os ensaios seguintes isolaram os eixos e confirmaram Y como eixo de procura. A procura contínua deu lugar a uma sequência de subida e descida para controlar a evolução da referência. \cite{incidentes,primeiros,evolucao}
+
+\textbf{O erro aumentava após uma ação de correção.} Em tentativas isoladas, a roda movia o cubo no sentido contrário ao necessário. A resolução começou pela verificação da correspondência entre eixo físico e componente da imagem. Em Y também se observou que um pedido de travagem acelerava a roda no sentido do movimento. Corrigimos o sinal da travagem e passámos a iniciar a desaceleração antes do centro quando o corpo já se aproxima. O episódio em que o ponto foi adquirido e depois perdido motivou esta mudança. A frequência de oscilação após a última afinação ainda não foi medida.
+
+\textbf{A correção em Z era pequena.} Entre $\degval{2}$ e $\degval{4}$ de erro, a roda ganhava velocidade e o ponto quase não se deslocava. O atrito e o desequilíbrio podem contribuir. Passámos a comparar o erro antes e depois de quatro impulsos e a reforçar a ação apenas quando o progresso era insuficiente. Falta isolar o efeito mecânico desta alteração.
+
+\textbf{Havia deteções sem vídeo fluido.} O computador podia receber o centro e o desvio do ponto mesmo quando uma imagem não chegava completa. A imagem antiga era repartida por várias mensagens. Espaçar os envios melhorou a receção, o que revelou um problema nessa fase. Permanecia também tempo de processamento na placa. A captura em cinzento eliminou a descodificação JPEG no percurso principal e o vídeo de 40×30 passou a ser enviado de uma vez. Separar as duas alterações ajudou a perceber de onde vinham as melhorias que medimos. \cite{primeiros,evolucao,pr25}
+
+\textbf{O erro visual era mostrado como zero em IDLE.} O ponto estava fora da mira e o painel indicava $0^\circ$. O valor apresentado vinha do estado de controlo, que nesse modo não estava a corrigir a pontaria. Passámos a ligar a indicação à medição visual. A alteração tornou possível testar onde a câmara via o ponto antes de ativar as rodas. \cite{primeiros,evolucao,pr25}
+
+\textbf{A roda tendia a parar ao centrar.} Pedir zero a uma roda em rotação causa uma travagem que pode desviar o corpo. Conservámos a velocidade medida à entrada na banda de $\pm\degval{2}$. Uma variante com $\pm\degval{1}$ foi retirada. Para recuperar de um desvio maior guardámos, em separado, a orientação do cubo. \cite{base,regressao}
+\clearpage
+\section{Testes, verificação e validação}
+\label{sec:testes}
+\subsection{Método e leitura dos resultados}
+O objetivo dos testes foi seguir o sinal desde o pedido da estação até à resposta física do cubo. Para cada resultado, interessa registar o que se pediu, o que a placa recebeu, o que o motor devolveu e o movimento observado do corpo. Em bancada acrescenta-se a versão gravada, o modo, o estado dos sensores, a posição inicial do ponto e o motivo de paragem, quando existe. Quando faltam esses dados, a conclusão tem de ficar limitada ao que o registo mostra.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{34mm}Y Y@{}}
+\toprule \tabhead{Método} & \tabhead{O que foi comparado} & \tabhead{O que permite concluir}\\ \midrule
+Teste do programa em PC &
+Mensagens enviadas e recebidas. Passagem entre estados. Sequência de pedidos às rodas e limites configurados. &
+Confirma o cumprimento de regras do programa nos casos ensaiados.\\
+Simulação com o programa de controlo &
+Medição estimada, posição conhecida pelo modelo e resposta calculada a ordens e perturbações. &
+Avalia a resposta no modelo de referência, com condições que se podem repetir.\\
+Gravação e arranque no cubo &
+Versão gravada, ligação, imagem, estado dos sensores e informação dos controladores. &
+Confirma que o equipamento arranca e disponibiliza os subsistemas nessa tentativa.\\
+Movimento no gimbal &
+Erro visual nos dois sentidos, velocidade das rodas, rotação do corpo e estado ao longo do tempo. &
+Avalia o movimento físico, incluindo atrito, desequilíbrio, perdas de comunicação e travagem.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\paragraph{Medidas de tempo e precisão.}
+No teste de $\degval{30}$, marcamos o instante em que o cubo fica livre para rodar, a primeira deteção aceite e a entrada na banda. O intervalo até à deteção mede a procura. O intervalo desde a libertação até à entrada na banda mede a centragem. A partir dessa entrada, contamos o tempo consecutivo com os dois erros dentro da tolerância. Se um sair, a contagem de retenção recomeça.
+
+\paragraph{Quando se perde informação.}
+Se existe um intervalo sem medições, perde-se a possibilidade de dizer que o erro se manteve dentro da banda durante esse intervalo. Numa repetição do teste de retenção interessa guardar a evolução completa do erro e marcar as observações que faltam. Pelo mesmo motivo, contamos separadamente imagens captadas, medições recebidas e imagens completas. A taxa de acerto em cenas conhecidas é uma quarta medida. \cite{guiao,sil,primeiros,evolucao}
+
+\clearpage
+\subsection{Verificação no computador}
+\label{sec:verificacao}
+\textbf{Unidades.} Verificámos a conversão entre a estação e o controlo com valores conhecidos. Dividir 3000 rpm por 60 dá 50 voltas/s. Multiplicar por $2\pi$ dá 314,16 rad/s. Uma diferença nesta conversão alteraria a ordem que chega à roda.
+
+\textbf{Comunicações.} Alterámos uma mensagem e verificámos que o recetor detetou a diferença pelo código de integridade (CRC). As 23 verificações do protocolo passaram, incluindo a ordem dos eixos e as unidades. Verificámos ainda o arranque da aplicação, o painel, a visão e a leitura dos registos de bancada. \cite{base}
+
+\textbf{Procura.} No ensaio de 6 de dezembro simulámos uma roda que acompanhava o pedido e outra que ficava atrasada. Em ambas, a referência mudava de degrau a cada 1,5 s na descida intermédia. O programa final conserva o intervalo e altera o pico e o número de degraus. \cite{evolucao,base}
+
+\textbf{Manutenção da rotação e regresso.} Verificámos que o programa guardava a velocidade da roda, que a redução era gradual e que interromper o alinhamento antes dos 5 s impedia o regresso à orientação guardada. Testámos também o fim da recuperação ao esgotar o tempo disponível e a retoma da procura. \cite{regressao}
+
+\subsubsection*{Ensaio de recuperação de $\degval{25}$ no computador}
+Executámos o código de controlo da placa com medições simuladas. Após 5 s de alinhamento, impusemos uma rotação de $\degval{25}$ ao longo de 1 s e libertámos o modelo em repouso. Repetimos em cada sentido, com deteção contínua e com o ponto temporariamente ausente. Mantivemos o envio de imagens nos dois casos.
+
+\begin{tabularx}{\linewidth}{@{}L{23mm}Y L{33mm}L{35mm}@{}}
+\toprule \tabhead{Eixo} & \tabhead{Casos aprovados} & \tabhead{Erro absoluto} & \tabhead{Velocidade do corpo em módulo}\\ \midrule
+Y & 4 de 4 & $\degval{1{,}837}$ & 0,0124 rad/s\\
+Z & 4 de 4 & $\degval{1{,}416}$ & 0,0135 rad/s\\
+\bottomrule
+\end{tabularx}
+
+Os valores correspondem ao primeiro instante em que o erro ficou abaixo de $\degval{2}$ e a velocidade abaixo de 0,015 rad/s. Os módulos coincidiram nos quatro casos de cada eixo. O modelo considerou um eixo de cada vez, inércia de 0,020 kg·m$^2$ e resposta ideal ao binário. Estes resultados verificam a decisão do programa. O efeito do atrito e do desequilíbrio exige o ensaio físico. \cite{regressao}
+
+
+\clearpage
+\subsection{Ensaios em simulação}
+\label{sec:simulacao}
+A simulação de referência corre no computador. Um modelo calcula o movimento do cubo, as leituras dos sensores e a cena da câmara. O programa de controlo recebe essas entradas e manda atuar a roda simulada. Conhecemos a posição verdadeira dentro do modelo e podemos compará-la com o que o controlo estima. Os testes abaixo correspondem à campanha de referência de um eixo. A revisão ótica de dois eixos tem uma verificação própria das funções descritas na Secção~\ref{sec:verificacao}.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{34mm}Y Y@{}}
+\toprule \tabhead{Ensaio} & \tabhead{Como foi feito} & \tabhead{Resultado no modelo}\\ \midrule
+Velocidade da roda (R2) &
+Com o corpo do modelo imobilizado, pediu-se à roda 3000 rpm. Mediu-se o tempo até permanecer dentro de 2\% do valor pedido. &
+0,40 s para estabilizar na banda. Assim se avaliou a resposta isolada do motor no modelo.\\
+Atitude e deriva (R1) &
+Aplicaram-se rotações ao modelo e comparou-se a orientação estimada com a conhecida. Repetiu-se com e sem magnetómetro. &
+Com magnetómetro, erro máximo de $\degval{0{,}98}$ e deriva de $-0{,}17^\circ$/min. Só com giroscópio, o erro máximo foi $\degval{8{,}5}$.\\
+Degrau de atitude (R3) &
+Pediu-se uma rotação de $\degval{45}$ em três repetições com variações no ruído simulado. &
+Assentamento em 1,7--1,8 s na banda de $\pm\degval{1}$. Erro final máximo de $\degval{0{,}48}$.\\
+Deteção (R4) &
+Geraram-se 400 imagens com posição do ponto conhecida e variações de luz e sombra. Testaram-se ainda 50 imagens com a câmara tapada. &
+O ponto foi localizado com menos de dois píxeis de erro nas 400 imagens. Nenhuma deteção nas 50 imagens tapadas.\\
+Centragem (R5a) &
+Iniciou-se o seguimento com $\degval{30}$ de erro. &
+Entrada na banda de $\pm\degval{2}$ em 1,15 s.\\
+Retenção (R5b) & Mediu-se o tempo seguido na banda. & Cerca de 65 s com erro máximo de $\degval{1{,}97}$.\\
+Perturbação (R6a) &
+Impôs-se uma perturbação de cerca de $\degval{20}$. &
+Recuperação em 1,08 s.\\
+Alvo móvel (R6b) & Deslocou-se o alvo a $\degval{3}$/s. & Erro máximo de $\degval{2{,}14}$ sem perder o seguimento.\\
+Oclusão (R6c) & Tapou-se a câmara por 2 s. & Deteção recuperada 0,09 s após destapar.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+O tempo de 1,08 s pertence ao modelo de um eixo. Na bancada, o atrito dos anéis, o desequilíbrio e as condições de iluminação influenciam o regresso ao ponto. \cite{guiao,sil}
+
+\clearpage
+\subsection{Os cinco ensaios do guião}
+\label{sec:cinco}
+Repetimos o nível 6 do simulador de um eixo. O relógio começa no arranque da simulação e o pedido de seguimento ocorre aos 2 s. A faixa verde representa os $\pm\degval{2}$. Durante a retenção, a roda continua a girar com o erro perto de zero. \cite{sil}
+
+\begin{figure}[h!]\centering
+\includegraphics[width=\linewidth]{figuras/simulacao.png}
+\caption{Repetição de 14 de dezembro, com os tempos contados desde o arranque nos quatro gráficos. A e C ampliam a centragem e o regresso. B isola o intervalo de retenção. D mostra a roda durante os 132 s da simulação.}
+\end{figure}
+
+{\small\begin{tabularx}{\linewidth}{@{}L{26mm}Y L{38mm}Y@{}}
+\toprule \tabhead{Ensaio} & \tabhead{Critério do guião} & \tabhead{Simulação repetida} & \tabhead{Bancada até à revisão}\\ \midrule
+1. Aquisição & De $\degval{30}$ à banda em menos de 6 s. & 1,15 s desde o pedido. & Aquisição observada. Tempo por medir.\\
+2. Retenção & 60 s seguidos dentro de $\pm\degval{2}$. & Cerca de 65 s. Máximo de $\degval{1{,}97}$. & Falta a série de 60 s nos dois eixos.\\
+3. Perturbação & Cerca de $\degval{20}$, regresso em menos de 4 s. & 1,05 s desde o início da perturbação. & Regresso a $\degval{25}$ observado sem tempo medido.\\
+4. Alvo móvel & Acompanhar sem perder o alvo. & A $\degval{3}$/s, nenhuma amostra em procura. & Por documentar.\\
+5. Oclusão & Tapar 2 s e retomar sem intervenção. & Retoma 0,09 s após destapar. & Por documentar.\\
+\bottomrule\end{tabularx}}
+
+A série arquivada em \code{results/summary.md} indica 1,08 s para o terceiro ensaio. A repetição deu 1,05 s. A diferença é de 0,03 s e a sua causa não foi isolada. Os dois valores pertencem ao simulador. A pontaria fora do centro da fase 7 tem um ensaio próprio no Anexo~\ref{sec:videos}.
+\clearpage
+\subsection{Evidência do cubo real: arranque, câmara e deteção}
+\label{sec:resultados}
+\textbf{4 de dezembro: leitura antes de atuar.}
+Com o ponto visível à esquerda da imagem, verificámos que a antiga indicação de erro era zero em espera. A estação passou a apresentar a medição de visão. Na observação registada, o erro ficou em $-23{,}73^\circ$ na horizontal e $+0{,}51^\circ$ na vertical. Esta medição mostrou que a estação distinguia a direção do ponto mesmo sem ativar o seguimento. Também se observou a redução da indicação do giroscópio em repouso de $-1{,}34^\circ$/s para $+0{,}007^\circ$/s após recalibração. Este teste observa a leitura em repouso, pelo que a exatidão da atitude durante uma rotação continua a exigir um ensaio próprio. \cite{primeiros,evolucao}
+
+\textbf{4 e 5 de dezembro: do quadro à imagem mostrada.}
+Num ensaio de 8 s, o espaçamento entre envios aumentou de uma para 39 as imagens completas recebidas. Depois, com captura nativa em cinzento, passou-se de 82 para 13 ms de processamento por imagem. A estação chegou a mostrar 18,5 imagens/s. O ensaio de 18,5 imagens/s refere-se à pré-visualização e à versão gravada a 20 MHz. A fase 7 tenta primeiro 26,67 MHz e inclui uma alternativa a 20 MHz. A cadência indicada pertence ao ensaio de 5 de dezembro. \cite{primeiros,evolucao,pr25}
+
+\textbf{6 de dezembro: recuperação e série em espera.}
+Ao reiniciar o cubo depois de um arranque sem vídeo, chegaram 28 imagens e 37 medições de visão em cerca de 6,3 s. Houve depois uma recusa por ausência de Y, que persistiu em 42 leituras. Foi possível recuperar Y numa tentativa posterior e recalibrar o sensor inercial numa fase distinta. Numa série já com visão disponível, recolhemos as seguintes medidas. \cite[pp.~9--10]{evolucao}
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{54mm}L{36mm}Y@{}}
+\toprule \tabhead{Grandeza} & \tabhead{Valor registado} & \tabhead{Como interpretar}\\ \midrule
+Tempo típico entre imagens a bordo & 51 ms & Aproximadamente 20 imagens/s na série.\\
+Medições de visão recebidas no computador & 114 em cerca de 7 s & Cerca de 16,2 mensagens de visão/s.\\
+Medições recebidas com deteção aceite & 114 em 114 & O ponto foi aceite nas mensagens recebidas com esta cena.\\
+Imagens completas mostradas na série de 5 de dezembro & Até 18,5 imagens/s & Taxa de vídeo numa medição diferente da série de 114 mensagens.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+Os 114 casos aceites descrevem as mensagens que chegaram. Um ensaio completo da taxa de acerto tem de incluir imagens em que a posição real do ponto seja conhecida, imagens sem alvo e condições de iluminação diferentes.
+
+\begin{figure}[h!]\centering
+\begin{tikzpicture}[x=0.107cm,y=0.57cm]
+\node[anchor=west,font=\small\bfseries] at (0,2.4) {Tempo por imagem (ms)};
+\fill[muted] (0,1.1) rectangle (82,1.72);
+\fill[teal] (0,0) rectangle (13,0.62);
+\node[right,font=\small] at (82,1.41) {82};
+\node[right,font=\small] at (13,.31) {13};
+\node[left,font=\small] at (0,1.41) {Antes};
+\node[left,font=\small] at (0,.31) {Cinzento};
+\end{tikzpicture}
+\caption{Processamento na placa. Com a captura em cinzento, o tempo por imagem diminuiu 69 ms, cerca de 84\%. A transmissão até ao PC é medida em separado.}
+\end{figure}
+\clearpage
+\subsection{Evidência do cubo real: do primeiro contacto ao regresso}
+\label{sec:retorno}
+\paragraph{6 de dezembro. Aquisição em movimento.}
+Com uma roda de cada vez, identificámos Y para a correção vertical e Z para a horizontal. Durante uma passagem, a câmara detetou o ponto, o cubo oscilou e perdeu-o. A velocidade medida em Y rondava $\degval{24}$/s no instante da perda. A equipa introduziu a travagem antecipada. A revisão \code{dc5186d} arrancou em IDLE com imagem, unidade inercial e três rodas disponíveis. \cite[pp.~10--12]{evolucao}
+
+\paragraph{Fase 7. Como o cubo encontra novamente o ponto.}
+Se o cubo rodar o suficiente para o ponto sair da imagem, a câmara deixa de indicar para que lado corrigir. Usámos a orientação estimada no último alinhamento como referência para o regresso. A figura resume a sequência para um ponto fixo. \cite{base}
+
+\begin{center}
+\begin{tikzpicture}
+\node[block,text width=42mm] (a) at (0,0) {\textbf{Alinhar}\\Até $\degval{2}$ por eixo\\durante 5 s seguidos};
+\node[block,text width=42mm] (b) at (5.45,0) {\textbf{Guardar}\\Atualizar a orientação enquanto alinhado};
+\node[block,text width=42mm] (c) at (10.9,0) {\textbf{Regressar}\\Desvio de pelo menos $\degval{10}$ em Y ou Z};
+\draw[flow] (a)--(b);
+\draw[flow] (b)--(c);
+\end{tikzpicture}
+\end{center}
+
+O giroscópio permite estimar a rotação desde a posição guardada. O regresso termina quando a câmara volta a confirmar o alinhamento e a velocidade angular em cada eixo é, em módulo, no máximo 0,015 rad/s. A referência expira 15 s após sair do alinhamento. Uma nova sessão ou a falta de imagens recentes limpa a memória. O limiar de $\degval{10}$ deixa os desvios pequenos a cargo da visão. Os 15 s limitam o uso de uma orientação antiga.
+
+\medskip
+\textbf{Resultado observado no gimbal.}\par\smallskip
+\begin{tabularx}{\linewidth}{@{}L{39mm}Y@{}}
+\toprule \tabhead{Etapa} & \tabhead{Observação da equipa}\\ \midrule
+Condição inicial & O cubo manteve o ponto alinhado durante 5 s.\\
+Perturbação & O cubo sofreu um desvio de $\degval{25}$ relativamente à orientação inicial.\\
+Resultado & O cubo regressou ao ponto sem nova ordem de pontaria.\\
+Limite do registo & Não dispomos de uma série temporal com o erro final, o tempo de regresso e as repetições por eixo e sentido.\\
+\bottomrule
+\end{tabularx}
+
+\noteBox{\textbf{Validação física.} Confirmámos a recuperação de $\degval{25}$ no cubo. Para avaliar o requisito R6a falta medir o tempo de recuperação após cerca de $\degval{20}$ e compará-lo com os 4 s do guião. Os oito casos da Secção~\ref{sec:verificacao} são simulados. \cite{bancada,guiao}}
+
+
+
+
+
+
+
+
+
+
+
+
+
+\paragraph{Registo independente de 13 de dezembro.}
+O ficheiro \code{cubo_20261213_175923.csv} tem 2734 amostras em 698,1 s, com intervalos até 2,835 s. Só há velocidades da roda Z. Sem os restantes eixos e a revisão do programa, não podemos atribuir esta série ao ensaio de $\degval{25}$.
+
+\begin{center}
+\includegraphics[width=.84\linewidth]{figuras/roda-z.png}
+\end{center}
+{\small\textbf{Leitura do registo.} Cada ponto corresponde a uma velocidade medida. Os valores variaram entre $-3436$ e $+3714$ rpm. O sinal indica o sentido de rotação. Os intervalos sem dados ficam em branco.}
+\clearpage
+\subsection{Passagem rápida pelo ponto no ensaio de 15 de dezembro}
+\label{sec:passagem}
+\textbf{Porque falhou a primeira tentativa.} Na tentativa A, a estação indicou duas deteções separadas por uma perda do ponto. O registo interno do ESP32 identificou a paragem por \code{body_rate}. No instante da paragem, o giroscópio mediu cerca de $\degval{71,6}$/s em Y. Nas amostras imediatamente anteriores à paragem, o pedido direto de binário em Y era nulo. O cubo entrou em \code{IDLE}. Cerca de 0,37 s depois, ainda rodava a $\degval{102,3}$/s em Y.
+
+\paragraph{O que alterámos.}
+Mantivemos os degraus da roda Y. Para saber onde a câmara viu o ponto pela última vez, usamos a orientação da amostra inercial imediatamente anterior ou simultânea à captura. Durante uma passagem rápida, a travagem pode pedir até 0,018 N\,m por eixo. Uma deteção ainda rápida atualiza a referência. Quando a rotação desce até 0,120 rad/s, o cubo pode retomar o regresso se já não houver excesso de velocidade. Basta reconhecer novamente o ponto para iniciar a correção visual lenta, mesmo fora dos $\pm\degval{2}$. A proteção por excesso persistente mantém-se. \cite{regressao}
+
+\begin{figure}[h!]
+\centering
+\includegraphics[width=.98\linewidth]{figuras/track-dez15.png}
+\caption{Registo físico por UDP de 15 de dezembro. Cada traço representa uma amostra recebida. A e B estão separadas por um reinício. O relógio de cada linha começa na entrada observada em \code{TRACK}.}
+\end{figure}
+
+{\small
+\begin{tabularx}{\linewidth}{@{}lrrrY@{}}
+\toprule
+\tabhead{Tentativa}&\tabhead{Amostras}&\tabhead{LOCKED}&\tabhead{Intervalo máximo}&\tabhead{Maior série em LOCKED}\\ \midrule
+A & 121 & 2 & 2,635 s & Uma amostra isolada\\
+B & 403 & 49 & 1,624 s & 30 amostras em 8,716 s\\
+C & 379 & 49 & 1,214 s & 40 amostras em 7,914 s\\ \bottomrule
+\end{tabularx}}
+
+\paragraph{O que conseguimos demonstrar.}
+A equipa observou a retoma do seguimento no cubo após a alteração. Nos registos B e C, a estação recebeu sequências de deteções aceites. O ficheiro \code{cubo_20261215_160940.csv} não identifica a revisão nem contém a orientação guardada ou os dois erros óticos. As durações da tabela medem o intervalo entre amostras. Não permitem comprovar a trajetória de regresso nem a retenção durante 60 s.
+
+\textbf{Verificação no PC.} Testámos a passagem rápida nos dois sentidos de Y e Z, a entrada lenta e a retoma da procura após 3 s. Os quatro casos de inversão e os oito casos de perturbação de $\degval{25}$ passaram no modelo. O Anexo~\ref{sec:videos} reserva os dois registos em vídeo.
+
+\clearpage
+\section{Procedimento de demonstração}
+\label{sec:demo}
+\begin{enumerate}[itemsep=5pt]
+\item \textbf{Preparar a montagem.} Identificar a versão e verificar o curso dos anéis, a iluminação, a distância ao alvo e o acesso a STOP. Manter a zona de movimento livre.
+\item \textbf{Confirmar a ligação física.} Com a montagem imóvel durante a calibração, ligar a estação ao endereço do cubo por UDP. Confirmar IDLE, IMU válida, três rodas disponíveis e imagem recente. Se faltar uma condição, interromper a preparação.
+\item \textbf{Iniciar o registo.} Guardar o CSV e filmar a montagem e a estação com um instante comum identificável. Antes de atuar, confirmar a deteção e os dois erros da imagem.
+\item \textbf{Aquisição.} Medir o desvio inicial de $\degval{30}$. Pedir \emph{Fixar alvo} e marcar a libertação do cubo, a primeira deteção e a entrada na banda. Comparar o tempo desde a libertação com 6 s. Pedir STOP se o erro crescer persistentemente, faltar uma medição essencial ou o cubo se aproximar do suporte.
+\item \textbf{Retenção.} Durante 60 s, registar o máximo do erro absoluto em cada eixo. Identificar falhas de medição. O aviso sonoro assinala apenas o alinhamento instantâneo.
+\item \textbf{Perturbação.} Após 5 s alinhado, registar o eixo, o sentido e o desvio efetivo no ensaio supervisionado de cerca de $\degval{20}$. Marcar início e fim da perturbação e o regresso à banda. Indicar de que instante se contou o tempo. Não tocar nas partes móveis.
+\item \textbf{Alvo móvel.} Deslocar lentamente o cartaz, registar a duração e observar se o alvo se mantém detetado e se o cubo volta ao modo de procura.
+\item \textbf{Oclusão.} Tapar o ponto durante 2 s mantendo a câmara ativa. Destapar e medir o tempo até à primeira deteção aceite com seguimento retomado sem intervenção.
+\item \textbf{Fase 7.} Iniciar com \emph{Fixar alvo}, que repõe a referência a zero. Escolher um desvio horizontal e usar \emph{Aplicar pontaria}. Comparar a posição medida com a pedida. O som continua associado ao centro da imagem.
+\item \textbf{Terminar.} Pedir STOP e confirmar IDLE, as velocidades das rodas e a imobilização visível. Guardar o motivo da paragem antes de iniciar outro ensaio.
+\end{enumerate}
+
+\paragraph{Como documentar a demonstração.}
+Usar os identificadores do Anexo~\ref{sec:videos} no vídeo e no CSV correspondente. Guardar o motivo de paragem e as tentativas interrompidas. Se o CSV trouxer apenas o eixo Z, complementar com a gravação dos dois erros na estação. Um intervalo sem medições impede confirmar a retenção contínua.
+
+\clearpage
+\section{Lições aprendidas}
+\subsection{A referência de eixos define-se na montagem}
+Enquanto olhávamos apenas para o identificador da roda, era fácil assumir uma correspondência com a horizontal e a vertical da imagem. Os ensaios isolados de Y e Z mostraram o percurso completo entre a ordem, a rotação do corpo e o movimento aparente do ponto. Num ensaio seguinte, começaríamos por marcar no esquema da montagem o sentido observado de cada roda e a componente afetada na imagem. Assim, um erro de sinal pode ser resolvido antes de juntar as malhas.
+
+\subsection{Medir a roda e medir o cubo são coisas diferentes}
+Uma roda pode ganhar velocidade com pouco progresso de pontaria. O atrito do suporte, o desequilíbrio e a inércia mudam a resposta do conjunto. Por isso, um gráfico só com rpm ajuda a perceber o que fez o motor, mas deixa por responder quanto o corpo rodou. A evolução da velocidade angular do corpo e do erro visual, vista junto das rpm, permite perceber se vale a pena aumentar a atuação ou se o cubo já precisa de travar.
+
+\subsection{Uma confirmação e um resultado físico têm tempos diferentes}
+O cubo pode indicar que recebeu STOP enquanto as rodas ainda giram. Do mesmo modo, \emph{Apontado} significa que uma leitura entrou na banda de indicação. Durante o ensaio aprendemos a procurar a sequência de acontecimentos: pedido aceite, mudança de modo, resposta do motor e posição do corpo depois de assentar. É esta sequência que deve aparecer nos resultados, sobretudo quando há um limite de tempo.
+
+\subsection{Testes separados evitam mudar várias coisas ao mesmo tempo}
+O caso do vídeo mostrou que havia tempo gasto a tratar a imagem e também perdas no envio para o computador. Medir a receção de quadros completos e o tempo de tratamento em separado permitiu perceber o efeito de cada alteração. O mesmo se passou com a recusa de seguimento: recuperar a roda Y resolveu uma condição, e recalibrar a unidade inercial resolveu a seguinte. Um diagnóstico por etapas é mais fácil de defender do que atribuir ambos os casos à ligação.
+
+\subsection{O valor de um ensaio depende do registo}
+O regresso após $\degval{25}$ mostrou-nos que conseguimos recuperar o ponto. Sem o instante em que termina a perturbação e o instante em que o erro estabiliza, não conseguimos calcular a duração. Passámos a distinguir, na apresentação dos resultados, a observação do grupo, o registo com tempos e a simulação. No próximo ensaio, uma pessoa deve acompanhar a montagem e outra confirmar que o ficheiro contém os dois instantes antes de mudar de configuração. \cite{bancada}
+
+\subsection{Separar a interface do resultado físico}
+O mesmo painel pode receber dados simulados ou dados do ESP32-S3. Uma captura sem indicação da origem pode levar a atribuir ao cubo o desempenho do modelo. Para evitar essa confusão, o registo da demonstração deve mostrar o ambiente selecionado, a montagem e o instante da ordem.
+
+
+\clearpage
+\section{Próximos passos}
+\label{sec:pendentes}
+\subsection{Primeiro, tornar a bancada repetível e segura}
+Repetir o arranque com a mesma montagem, alimentação e versão, anotando a sequência em que aparecem a imagem, as três respostas dos motores e a indicação inercial. O vídeo e Y regressaram em tentativas posteriores, mas a origem das interrupções ficou em aberto. Guardar a ordem e o instante das falhas permite separar um problema de arranque da câmara de uma falha de ligação ou alimentação.
+
+Medir em Y e Z o binário necessário para iniciar o movimento nos dois sentidos. Comparar o pedido, a resposta da roda, a rotação do corpo e o erro visual. Isto permite perceber se os impulsos vencem o atrito ou apenas fazem a roda ganhar velocidade. Medir também o tempo desde o pedido de paragem até à imobilização.
+
+\subsection{Depois, medir a tarefa completa}
+Repetir a procura a partir de várias orientações iniciais. Guardar o ângulo percorrido por ciclo, o tempo até à primeira medição aceite e o tempo até entrar e permanecer na banda. Assim se testa se a procura cobre efetivamente a zona onde o alvo pode estar. Durante os 60 s de retenção, registar os erros horizontal e vertical e marcar quando começa a descida das rpm. Este registo permite avaliar se recuperar margem nas rodas perturba a pontaria.
+
+Para avaliar R6a, repetir o desvio de cerca de $\degval{20}$ em cada eixo e sentido. Cronometrar desde o início da perturbação, tal como na simulação, e anotar também o instante de libertação e as saídas posteriores da banda. Comparar cada tempo com 4 s. Testar separadamente o alvo móvel, a oclusão de 2 s e a referência deslocada. Assim, uma falha de deteção não fica confundida com uma resposta lenta das rodas.
+
+\section{Conclusão}
+O sistema reúne três rodas, medição inercial, câmara e estação de terra. O controlo ótico usa duas rodas para corrigir o ponto e verifica o estado das três. No modelo de um eixo, os cinco ensaios cumpriram os critérios do guião. Em bancada, a captura em cinzento reduziu o processamento de 82 para 13 ms por imagem. A equipa observou a retoma após passagem rápida e o regresso ao ponto após 5 s de alinhamento e um desvio de $\degval{25}$.
+
+Para completar a avaliação física precisamos dos tempos de aquisição e recuperação, da série de retenção de 60 s e dos registos de alvo móvel e oclusão. A fase 7 permite pedir uma posição fora do centro. O respetivo resultado deve ser avaliado pelo erro em relação ao pedido da estação.
+
+\clearpage
+\section{Elementos de entrega}
+O arquivo \code{CubeSat_AE_Codigo_e40145c.zip} contém o firmware de 15 de dezembro e os respetivos testes. A \href{https://github.com/GVcnt251/CubeSat-AE/releases/tag/phase-7-offset-pointing}{fase 7 publicada} conserva a versão anterior. A comunicação descrita no Anexo~\ref{sec:icd} manteve-se.
+\begin{description}[style=nextline]
+\item[Estação de terra.] A aplicação \code{gs_app.py} está em \code{groundstation/}. O ficheiro \code{COMO_EXECUTAR.md} descreve o arranque. Para ligar ao cubo por Wi-Fi, indicar o endereço IP do equipamento e a porta UDP configurada. A pasta \code{sim/} conserva os modelos e os testes em computador.
+\item[Programa do cubo.] A pasta \code{firmware/} contém o projeto ESP32-S3. A pasta \code{core/} contém o controlo, a deteção e as mensagens. O perfil \code{sdkconfig.track-bench} é a base da montagem ótica com rodas reais. O \code{README.md} identifica as opções de compilação.
+\end{description}
+
+\begingroup\raggedright
+\begin{thebibliography}{99}
+\addcontentsline{toc}{section}{Referências}
+\bibitem{email} Rodolfo Martins, cadeia de e-mails sobre o projeto do cubo e a entrega. 22 de outubro, 30 de novembro e 1 de dezembro de 2026.
+\bibitem{guiao} Rodolfo Martins, \emph{A cube that learns to point on its own}, guião de Aviónica e Espaciónica, 2026/27. Critérios nas pp.~3, 10 e 12--13. Fases e entregáveis na p.~19.
+\bibitem{primeiros} CubeSat-AE, \emph{Relatório de evolução no gimbal}, 4 e 5 de dezembro de 2026, pp.~1--8.
+\bibitem{evolucao} CubeSat-AE, \emph{Relatório de evolução no gimbal}, 4 a 6 de dezembro de 2026, pp.~1--12.
+\bibitem{pr25} CubeSat-AE, \href{https://github.com/GVcnt251/CubeSat-AE/pull/25}{Revisão de seguimento e vídeo de 5 de dezembro}, referência \code{9c97c58}.
+\bibitem{pr26} CubeSat-AE, \href{https://github.com/GVcnt251/CubeSat-AE/pull/26}{Revisão de bancada de 6 de dezembro}, referência \code{dc5186d}.
+\bibitem{sil} CubeSat-AE, campanha de simulação em \code{results/summary.md} e método em \code{sim/run_levels.py}.
+\bibitem{base} CubeSat-AE, \href{https://github.com/GVcnt251/CubeSat-AE/tree/ea8519c}{código da fase 7}, revisão \code{ea8519c}, 14 de dezembro de 2026.
+\bibitem{regressao} CubeSat-AE, \href{https://github.com/GVcnt251/CubeSat-AE/tree/e40145c}{revisão \code{e40145c}}, 15 de dezembro de 2026. Controlo em \code{firmware/main/app_main.c} e ensaios em \code{sim/test_return25.py}.
+\bibitem{bancada} Equipa CubeSat-AE, observação do regresso após $\degval{25}$ no gimbal, registada nas \href{https://github.com/GVcnt251/CubeSat-AE/releases/tag/phase-7-offset-pointing}{notas da fase 7}.
+\bibitem{incidentes} CubeSat-AE, \emph{Incidentes, diagnóstico e limitações dos ensaios de bancada}, 3 de dezembro de 2026.
+\end{thebibliography}
+\endgroup
+
+\clearpage
+
+\appendix
+\section{ICD TMTC da Ground Station e do CubeSat}
+\label{sec:icd}
+\noteBox{Versão de referência \code{e40145c}. A mensagem de três eixos usa a versão 1. O perfil ótico usa renovação nominal de 60 ms, prazo de 1,2 s e vídeo de 40×30 por UDP. Os diagnósticos dependem das opções de compilação. \cite{base}}
+
+\paragraph{Como ler este anexo.}
+Uma trama é uma mensagem com campos em posições fixas. A tabela indica a posição inicial de cada campo (\emph{offset}), o espaço ocupado e a unidade do valor. \emph{Payload} é a parte que leva o conteúdo. ACK é a resposta ao pedido recebido. CRC é o valor usado para detetar alterações na mensagem. Os valores precedidos de \code{0x} estão escritos em hexadecimal, uma forma compacta de indicar os bytes transmitidos.
+
+\subsection{Transporte, validação e enquadramento}
+\begin{itemize}
+\item \textbf{UDP.} O cubo escuta na porta \code{CONFIG_CUBE_GS_PORT}, 5000 por omissão. Cada TC leva exatamente uma trama por datagrama. A estação inicia com PING. O cubo usa como destinatário o último remetente de uma trama de TC bem enquadrada. Com captura de bancada ativa, \code{TC_BENCH_TRACE} tem resposta direta e preserva o destinatário regular. O perfil ótico agrupa seis tramas completas de imagem num datagrama.
+\item \textbf{USB-série.} O enquadramento aceita um fluxo de bytes com ressincronização pela palavra SYNC. O cliente TMTC série usa 921600, 8N1 por omissão. Exige firmware compatível. A consola USB de diagnóstico usa outro formato e dispõe de cliente de leitura a 115200 baud.
+\item \textbf{Tipos.} Inteiros sem sinal \code{u8/u16/u32}. Floats \code{f32} IEEE-754 binário32. Campos multibyte em little-endian e sem alinhamento adicional. Em formatos compactos, \code{<} indica little-endian, \code{B/H/I} correspondem a inteiros de 1/2/4 bytes e \code{f} a float de 4 bytes.
+\end{itemize}
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}l l l Y@{}}
+\toprule \tabhead{Offset}&\tabhead{Tamanho}&\tabhead{Campo}&\tabhead{Regra}\\ \midrule
+0--1 & 2 B & SYNC & \code{A5 5A}.\\
+2 & 1 B & LEN & Comprimento do payload, 0--240 bytes.\\
+3 & 1 B & TYPE & Tipo TM ou TC.\\
+4 & 1 B & SEQ & Sequência de 8 bits do emissor, com retorno a zero após 255.\\
+5 & LEN B & PAYLOAD & Conteúdo segundo TYPE.\\
+5+LEN & 2 B & CRC & CRC baixo e depois alto. CRC-16/CCITT-FALSE calculado de LEN até ao último byte do payload.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Comprimento total de $7+\mathrm{LEN}$ bytes. CRC com polinómio \code{0x1021}, inicialização \code{0xFFFF}, sem reflexão e sem XOR final. Vetor de teste \code{CRC("123456789") = 0x29B1}. Uma trama com CRC inválido é descartada antes de executar o comando.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{60mm}Y@{}}
+\toprule \tabhead{Exemplo}&\tabhead{Bytes hexadecimais completos}\\ \midrule
+PING, sequência 1 & \code{A5 5A 00 80 01 25 C7}\\
+TRACK, sequência 2 & \code{A5 5A 01 81 02 05 D9 C8}\\
+HEADING $\degval{45}$, sequência 3 & \code{A5 5A 04 84 03 00 00 34 42 8C AD}\\
+Configuração 20/20/10, sequência 5 & \code{A5 5A 03 87 05 14 14 0A EF C8}\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\paragraph{ACK, temporização e sinais.} Correlacionar o ACK por TYPE e sequência do TC. UDP pode perder, duplicar ou reordenar datagramas. Um comando de atuação requer confirmação pelo estado e pelo retorno do sensor. No núcleo, X corresponde a roll, Y a pitch e Z a yaw. Yaw positivo roda para a direita visto de cima. O píxel X cresce para a direita e Y para baixo. A reação do corpo à aceleração da roda é oposta. Os sinais configurados por eixo convertem a montagem real. A interface usa graus, graus/s, rpm, N·m e V. O núcleo usa radianos, rad/s e SI. \cite{base}
+
+\clearpage
+\subsection{Telemetria principal (cubo para estação)}
+\small
+\begin{tabularx}{\linewidth}{@{}l L{35mm} l Y@{}}
+\toprule \tabhead{Tipo}&\tabhead{Mensagem}&\tabhead{Bytes}&\tabhead{Envio e estrutura}\\ \midrule
+0x01 & \code{TM_STATE} & 52 & Estado legado, projeção de Z no firmware XYZ. Periódico, por omissão 20 Hz. Formato \code{<IBBH11f}.\\
+0x02 & \code{TM_VISION} & 36 & Por quadro processado no firmware, quando ativado. Formato \code{<IBBBB5fII}.\\
+0x03 & \code{TM_IMG} & 205 & Fragmento com cabeçalho de 5 B e 200 B de intensidade. Seis fragmentos por pré-visualização física, 24 no formato de referência do simulador.\\
+0x08 & \code{TM_STATE3} & 159 & Junto de \code{TM_STATE}, a partir do mesmo estado. Cabeçalho: versão = 1, estado IMU e máscara CAN (três \code{u8}). Seguem-se três blocos \code{TM_STATE} em X/Y/Z nos offsets 3/55/107.\\
+0x7F & \code{TM_ACK} & 3 & \code{u8 type_acked}, \code{u8 seq_acked}, \code{u8 status}. Status 0 aceite, 1 comprimento inválido, 2 tipo desconhecido, 3 argumento inválido ou condição de operação recusada.\\
+\bottomrule
+\end{tabularx}
+
+\medskip
+\textbf{\code{TM_STATE} · offsets e unidades}
+
+\begin{tabularx}{\linewidth}{@{}L{18mm}L{43mm}Y@{}}
+\toprule \tabhead{Offset}&\tabhead{Campo / tipo}&\tabhead{Interpretação}\\ \midrule
+0 & \code{t_ms}, u32 & Milissegundos desde o arranque.\\
+4, 5 & \code{mode}, \code{trk}, u8 + u8 & Modo 0 CALIB, 1 IDLE, 2 WHEEL, 3 RATE, 4 HEADING, 5 TRACK. Submodo 0 nenhum, 1 LOCKED, 2 COAST e 3 SEARCH.\\
+6 & \code{flags}, u16 & b0 alvo válido, b1 roda saturada, b2 magnetómetro válido, b3 calibrado, b4 inclinação elevada, b5 alívio de momento nos perfis que o sinalizam.\\
+8/12/16 & \code{heading}, \code{rate}, \code{bias} & f32 por campo. Atitude relativa em graus, velocidade angular e viés em graus/s.\\
+20/24 & \code{err}, \code{rate_ref} & f32 por campo. Erro em graus e referência em graus/s.\\
+28/32/36 & \code{wheel_rpm}, \code{wheel_cmd_rpm}, \code{torque} & f32 por campo. RPM medidas e pedidas, binário em N·m.\\
+40/44/48 & \code{vbat}, \code{target_err}, \code{cam_age} & f32 por campo. Tensão em V, erro angular do alvo antes do desvio, idade da câmara em s ($-1$ sem medida aceite).\\
+\bottomrule
+\end{tabularx}
+
+\medskip
+\textbf{\code{TM_VISION} · offsets.} 0 \code{t_capture_ms} (u32). 4/5/6/7 \code{found}, \code{accepted}, \code{n_cand}, reservado a zero (u8). 8/12 \code{x/y} em px, 16/20 \code{err_x/err_y} em graus, 24 contraste em níveis de cinzento (f32). 28 \code{area} em px e 32 \code{proc_us} em $\mu$s (u32). A deteção a 160×120 converte as coordenadas e a área para a escala de referência de 320×240, com centro geométrico $(159{,}5,119{,}5)$ px.
+
+\textbf{\code{TM_IMG} · remontagem.} \code{u8 img_id, chunk, n_chunks, w, h}, seguidos de intensidades por linhas. No cubo, a média 4×4 reduz 160×120 para 40×30. O quadro de 1200 B viaja em seis tramas completas, com 1272 B de payload num datagrama UDP. No simulador de referência, a média 4×4 de 320×240 produz 80×60 e 24 fragmentos. O recetor usa as dimensões do cabeçalho, agrupa pelo ID e apresenta o quadro com todos os fragmentos em ordem.
+
+\textbf{\code{TM_STATE3} · estados.} IMU 0 válida, 1 indisponível e 2 requer recalibração. Bits 0/1/2 da máscara correspondem a X/Y/Z. O valor 7 indica três retornos válidos. Confirmar máscara e modo antes de interpretar os campos dos três eixos.
+\normalsize
+
+\clearpage
+\subsection{Telecomandos e variantes (estação para cubo)}
+\small
+\begin{tabularx}{\linewidth}{@{}l L{49mm}Y@{}}
+\toprule \tabhead{Tipo}&\tabhead{Mensagem / payload}&\tabhead{Semântica}\\ \midrule
+0x80 & \code{TC_PING}, vazio & Inicia/sonda a ligação e recebe ACK.\\
+0x81 & \code{TC_SET_MODE}, u8 & Modo 1--5. IDLE pede parar. CALIB e o perfil condicionam alterações. TRACK no perfil físico pode exigir autorização e sensores válidos.\\
+0x82 & \code{TC_SET_WHEEL}, f32 & Referência da roda em rpm.\\
+0x83 & \code{TC_SET_RATE}, f32 & Velocidade angular em graus/s.\\
+0x84 & \code{TC_SET_HEADING}, f32 & Ângulo relativo à referência calibrada em graus.\\
+0x85 & \code{TC_SET_AIM}, f32 & Desvio horizontal desejado do alvo em graus no comando legado. O perfil ótico aplica o desvio no erro de controlo. A indicação \emph{Apontado} usa os erros óticos medidos relativamente ao centro.\\
+0x86 & \code{TC_SET_GAIN}, \code{<Bf} & ID e valor de ganho. Escala conforme a lista abaixo.\\
+0x87 & \code{TC_STREAM_CFG}, \code{<BBB} & \code{state_hz, vision_hz, img_every}. Zero desliga o fluxo respetivo. Na tarefa da câmara, \code{vision_hz} é um interruptor: com valor positivo envia por quadro processado. \code{img_every=N} envia uma de N.\\
+0x88 & \code{TC_RECAL}, vazio & Volta a CALIB. Manter a estrutura em repouso.\\
+0x89 & \code{TC_SET_VECTOR3}, \code{<BB3f} & Versão 1, operação e vetor XYZ. Operações 2 WHEEL (rpm), 3 RATE (graus/s), 4 HEADING e 5 AIM (graus).\\
+0x8A & \code{TC_SET_GAIN3}, \code{<BBBf} & Versão 1, eixo 0--2, ID, valor. Neste ID, o perfil TRACK físico descrito abaixo interpõe KEEPALIVE.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\paragraph{Ganhos no fio.} ID 0 \code{k_theta} (1/s), 1 \code{rate_kp}, 2 \code{rate_ki}, 3 \code{w_ref_max} (graus/s), 4 \code{a_ref_max} (graus/s$^2$), 5 \code{wheel_lim} (rpm), 6 \code{torque_max} (N·m), 7 \code{r_cam} (graus), 8 \code{r_mag} (graus), 9 \code{use_mag} (0/1), 10 \code{t_search} (s). Os ganhos 1 e 2 usam a escala do núcleo. A validação rejeita IDs inválidos e valores não admissíveis. Consultar a configuração da revisão para valores por omissão de cada eixo ou perfil.
+
+\subsubsection*{Extensões específicas do perfil físico}
+\begin{itemize}
+\item \textbf{\code{0x8A} KEEPALIVE.} Mensagem sem dados, enviada pelo IP e porta que iniciaram TRACK. Renovação imediata e depois a cada 60 ms. Prazo de 1,2 s no perfil ótico, 450 ms na variante sem controlo ótico Y/Z. Em TRACK físico, o comando de ganho XYZ com este ID recebe erro de comprimento.
+\item \textbf{\code{0x89} PROBE.} O perfil de diagnóstico pode reservar este ID para os bytes ASCII \code{PZ}. Nos restantes perfis, verificar se o comando vetorial está ativo.
+\item \textbf{\code{0x8F} \code{TC_ALIGNMENT_BUZZER}.} Um byte, 0 desliga, 1 liga e 2 testa apenas em IDLE. Requer o avisador configurado na placa. O som do PC é independente.
+\item \textbf{\code{0x8D} STOP REASON.} Pedido vazio. \code{TM_TRACK_STOP_REASON} (\code{0x0D}) responde com texto ASCII de comprimento variável, incluindo a possibilidade de vazio. Segue-se ACK. Os códigos incluem \code{link}, \code{imu}, \code{wheel_feedback}, \code{camera}, \code{target}, \code{body_rate}, \code{wheel_speed}, \code{centered} e \code{idle}. Perfis de ensaio incluem ainda \code{encoder_speed}, \code{encoder_peak}, \code{angle_limit}, \code{stalled} e \code{duration}.
+\end{itemize}
+
+\clearpage
+\subsection{Telecomandos e telemetria de diagnóstico}
+\begin{itemize}
+\item \textbf{Roda manual.} \code{TC_WHEEL_MANUAL} (\code{0x8C}) arma em IDLE com \code{<BB}, eixo 0--2 e modo 0 velocidade ou 1 binário. \code{<BBf} atualiza a referência em rpm ou N·m. A sessão começa a zero, exige a mesma origem UDP e avanço de sequência modular de 1 a 127. A Ground Station envia atualizações a cada 120 ms enquanto o botão está premido. Cada atualização renova a autorização por 450 ms. O watchdog do comando no moteus é de 120 ms. STOP pede IDLE. Requer \code{CUBE_WHEEL_MANUAL} e \code{CUBE_TRACK_LIVE}.
+\item \textbf{Diagnóstico de roda.} \code{TM_WHEEL_DIAGNOSTICS} (\code{0x0C}, 91 B) tem cabeçalho \code{<BBff}: versão 1, ativo, limite em rpm, limite em N·m. Seguem-se 3 registos \code{<BBB6f}, XYZ: indicador de validade (b0) e atualidade (b1), modo, avaria, velocidade (rpm), binário (N·m), posição (voltas), tensão (V), temperatura (°C) e componente da corrente do motor associada à produção de binário (A, NaN se indisponível).
+\item \textbf{Gimbal de bancada.} Com \code{CUBE_GIMBAL_TEST}, \code{TC_GIMBAL_TEST} (\code{0x8B}) com payload vazio pede o estado textual a \code{TM_GIMBAL_TEST_RESULT} (\code{0x0B}, ASCII, sem zero final). Um payload de 2 ou 3 bytes pede um perfil de ensaio: código ASCII do perfil, seletor \code{X}, \code{Z} ou \code{A}, e argumento opcional segundo o perfil. O ensaio de atitude em X aceita um sinal ASCII \code{+} ou \code{-}. A matriz de combinações está no gestor \code{handle_tc} de \code{comms.c}. Esta extensão refere-se aos perfis presentes na cópia local. O binário experimental da volta em yaw é histórico.
+\end{itemize}
+
+\subsubsection*{Captura de bancada}
+Disponível com \code{CUBE_BENCH_TRACE} e \code{CUBE_TRACK_LIVE}. O cliente pode pedir o resumo durante a atuação e descarregar duas séries de até 128 amostras cada, após a captura terminar. O comando de leitura preserva a sessão de operação ativa.
+
+\small
+\begin{tabularx}{\linewidth}{@{}L{40mm}L{34mm}Y@{}}
+\toprule \tabhead{Tipo}&\tabhead{Formato}&\tabhead{Ordem dos campos}\\ \midrule
+\code{TC_BENCH_TRACE} \newline 0x8E & vazio ou \code{<IBB} & Vazio pede resumo. Seis bytes pedem amostra pelo ID, série (0 ciclos de controlo, 1 vista geral) e índice cronológico. ACK 3 se a série, índice, ID ou estado da captura forem incompatíveis.\\
+\code{TM_BENCH_TRACE_INFO} \newline 0x0E & \code{<4B6I24s}, 52 B & Versão, estado (0 vazio, 1 ativo, 2 após paragem, 3 concluído), tipo (1 TRACK, 2 manual), eixo XYZ (255 no TRACK). ID, tempo da paragem em $\mu$s, contagens das séries 0/1, renovações e maior intervalo em $\mu$s. Motivo ASCII de 24 B, preenchido a zero.\\
+\code{TM_BENCH_TRACE_SAMPLE} \newline 0x0F & \code{<IBB4I5B22f3I}, 127 B & Espelho do pedido. Instante relativo, contagem, instante e intervalo da última renovação. Modo, submodo, estado IMU, máscara CAN e de saída. Quatro números WXYZ que, em conjunto, representam a orientação e seis triplos XYZ: velocidade angular (rad/s), RPM medidas, binário medido (N·m), RPM pedidas, binário explícito pedido (NaN indica valor não disponível no modo velocidade) e teto de binário. Idades XYZ do feedback em $\mu$s. \code{0xFFFFFFFF} representa tempo ausente.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+\paragraph{Validação do protocolo.} Na fase 7, \code{sim/test_protocol.py} passou 23 verificações em PC. Em bancada, confirmar o ACK do PING, verificar as mensagens periódicas e confrontar o motivo de paragem com o estado das rodas e da IMU. Ler a captura quando o estado for 3. \cite{base}
+
+\clearpage
+\subsection{Extensões do simulador e ligação interna CAN-FD}
+\small
+\begin{tabularx}{\linewidth}{@{}L{43mm}L{26mm}Y@{}}
+\toprule \tabhead{Extensão}&\tabhead{Payload}&\tabhead{Interpretação}\\ \midrule
+\code{SIM_SHOVE} 0xF0 & \code{<f} & Perturbação horizontal em graus.\\
+\code{SIM_COVER} 0xF1 & \code{<B} & 1 tapa, 0 destapa a câmara.\\
+\code{SIM_TARGET} 0xF2 & \code{<f} & Rumo do alvo em graus.\\
+\code{SIM_LIGHT} 0xF3 & \code{<f} & Intensidade luminosa, 1 nominal.\\
+\code{SIM_SHOVE_XY} 0xF4 & \code{<2f} & Perturbação horizontal/vertical em graus (yaw/$-$pitch).\\
+\code{SIM_GIMBAL_CFG} 0xF5 & \code{<4f} & Massa em kg, centro de massa XYZ em m. Exige IDLE.\\
+\code{SIM_REST} 0xF6 & vazio & Captura orientação física de repouso quando estabilizado em IDLE.\\
+\code{SIM_CAMERA} 0xF7 & \code{<BBff} & Ativar, índice, campo horizontal real e virtual em graus.\\
+\code{SIM_CAMERA_CENTER} 0xF8 & vazio & Comanda centragem no eixo ótico da webcam.\\
+\code{TM_SIM3} 0x04 & \code{<IB21f} & 89 B: tempo, máscara de saturação/alívio e sete triplos XYZ (atitude, velocidade angular, rpm medidas e pedidas, binário, erro e referência).\\
+\code{TM_GIMBAL} 0x05 & \code{<IH26f} & 110 B. Tempo, ID de repouso, 7 triplos (atitude, repouso, Euler relativo ZYX, ângulos dos planos, binário gravítico, gravidade e referência), massa, $g$ e CM XYZ.\\
+\code{TM_CAMERA} 0x06 & \code{<BBBBB8f} & 37 B e mensagem UTF-8. Modo, estado, deteção, presença na vista virtual e intenção de controlo. Seguem-se os campos de visão real/virtual, X/Y do ponto, yaw/pitch observados, cobertura da vista e idade do quadro em s.\\
+\code{TM_VIDEO} 0x07 & \code{<HBHH} + JPEG & ID do quadro, vista (0 completa/1 virtual), índice e total dos fragmentos. Até 230 B de JPEG a cores por fragmento.\\
+\bottomrule
+\end{tabularx}
+\normalsize
+
+Estas extensões pertencem ao servidor de PC. \code{TM_SIM3} e \code{TM_STATE3} têm estruturas diferentes. O simulador mantém o enquadramento da ligação real, permitindo testar GUI, ACK e trama sem ESP32. O ICD do repositório detalha as extensões de webcam e do gimbal. \cite{base}
+
+\subsubsection*{CAN-FD entre ESP32 e moteus}
+\begin{itemize}
+\item O ESP32 acede a controladores MCP2518FD por SPI. Cada canal corresponde a uma roda. A identidade do moteus e o sinal do eixo são parâmetros de configuração. O ID de pedido segue \code{((origem | 0x80) << 8) | destino} quando se pede resposta, com origem 0. A resposta usa \code{(moteus << 8) | 0}.
+\item O comando de velocidade usa modo posição do moteus com referência de posição NaN, velocidade em voltas/s e teto de binário em N·m. O firmware consulta modo, avaria, posição, velocidade e binário. O diagnóstico manual pode expor tensão, temperatura e componente da corrente do motor associada à produção de binário. A telemetria TMTC reconverte a velocidade da roda para rpm.
+\item O modo STOP indica a resposta do controlador ao pedido. Para verificar a imobilização, acompanhar as velocidades medidas e observar as rodas e o corpo. A troca de mensagens está implementada em \code{can_mcp2518fd.c}, \code{wheel.c} e \code{moteus_proto.c}. \cite{base}
+\end{itemize}
+\clearpage
+\section{Registo da demonstração física}
+\label{sec:videos}
+Os dois vídeos documentam o comportamento do cubo. Os campos em branco ficam reservados para os resultados medidos. A Secção~\ref{sec:passagem} apresenta a telemetria disponível.
+
+\input{ensaios.tex}\par
+
+\paragraph{Como conferir os resultados.}
+Em cada gravação, mostrar o cubo e a imagem da estação. Guardar o CSV correspondente. Na tabela, indicar o minuto e o segundo do início de cada ensaio.
+
+\begin{description}[style=nextline]
+\item[Aquisição e retenção.] Indicar os instantes de libertação e de entrada na banda, a duração contínua e o maior erro absoluto em Y e Z.
+\item[Perturbação.] Registar amplitude, eixo e sentido. Anotar o início, a libertação e o regresso. Para comparação com o simulador, contar desde o início da perturbação.
+\item[Alvo móvel e oclusão.] Identificar perdas de deteção, duração do movimento, intervalo em que o ponto esteve tapado e instante da retoma autónoma.
+\item[Referência deslocada.] Guardar o desvio pedido e o medido com o respetivo sinal. A diferença entre os dois dá o erro de pontaria.
+\end{description}
+
+\medskip\textbf{Observações e tentativas interrompidas.}\par
+\noindent\rule{\linewidth}{0.35pt}\par\medskip\rule{\linewidth}{0.35pt}
+\end{document}
