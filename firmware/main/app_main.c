@@ -52,6 +52,59 @@ typedef struct {
 } attitude_return_t;
 static attitude_return_t s_return;
 
+/* Only an acquisition from a scan can arm this short return. Keep it
+ * separate from the five-second lock and the ordinary pointing loop. */
+typedef struct {
+    bool scanning, armed, retracing;
+    uint64_t frame_us;
+    float q[4];
+} step_return_t;
+static step_return_t s_step;
+#define STEP_HANDOVER_RAD_S 0.120f  /* same as optical scan pause */
+
+static bool step_return_update(uint64_t now, bool visible, bool aligned, float error[3])
+{
+    if (visible) {
+        const float peak = fmaxf(fabsf(g_core.rate[WHEEL_AXIS_Y]), fabsf(g_core.rate[WHEEL_AXIS_Z]));
+        if (s_step.retracing && peak <= STEP_HANDOVER_RAD_S) {
+            /* A slow reacquisition hands over even at the edge of the frame.
+             * A fast glimpse instead refreshes the exposure reference below. */
+            memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
+            s_step = (step_return_t){0};
+            return false;
+        }
+        if (!s_step.scanning && !s_step.armed) return false;
+        if (s_step.scanning) {
+            s_step.scanning = false;
+            s_step.armed = peak > STEP_HANDOVER_RAD_S;
+        }
+        if (aligned && peak <= TRACK_POINT_SETTLED_RATE_RAD_S) s_step.armed = false;
+        if (!s_step.armed || s_step.frame_us == g_core.last_cam) return false;
+        /* Use the last IMU sample at or before exposure, not at delivery. */
+        for (unsigned j = 0; j < g_core.count; ++j) {
+            unsigned k = (g_core.head + CC_HIST - 1u - j) % CC_HIST;
+            if (g_core.hist_t[k] > g_core.last_capture) continue;
+            memcpy(s_step.q, g_core.hist_q[k], sizeof s_step.q);
+            s_step.frame_us = g_core.last_cam;
+            return false;
+        }
+        s_step = (step_return_t){0};
+        return false;
+    }
+    if (!s_step.armed) return false;
+    if (now - s_step.frame_us >= TRACK_OPTICAL_OCCLUSION_US) {
+        s_step = (step_return_t){0};
+        memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
+        return false;
+    }
+    if (!s_step.retracing) {
+        memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
+        s_step.retracing = true;
+    }
+    cc3_rotation_error(g_core.q, s_step.q, error);
+    return true;
+}
+
 static bool attitude_return_step(uint64_t now, bool aligned, const float q[4],
                                  float error[3])
 {
@@ -474,6 +527,7 @@ bool track_live_request(void)
 #ifdef CUBE_TRACK_HORIZONTAL_ONLY
     memset(s_horizontal_pulse, 0, sizeof s_horizontal_pulse);
     s_optical_scan = (track_optical_scan_t){0};
+    s_step = (step_return_t){0};
     s_optical_memory = (track_optical_memory_t){0};
     s_return = (attitude_return_t){0};
     s_optical_unload = (track_optical_unload_t){0};
@@ -519,6 +573,7 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
         bool optical_target_visible = false;
         bool optical_target_aligned = false;
         bool optical_holding = false;
+        bool step_damping = false;
         bool returning = false;
         bool optical_scanning = false;
         bool scan_hold_speed = false;
@@ -711,7 +766,20 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                  fabsf(g_core.rate[WHEEL_AXIS_Z]) <= TRACK_POINT_SETTLED_RATE_RAD_S));
             returning = !reason && attitude_return_step(now, recovered,
                                                         g_core.q, optical_error);
-            optical_holding = (remembering || returning) && action != TRACK_DAMP && !reason;
+            if (reason || s_return.ready) s_step = (step_return_t){0};
+            else if (step_return_update(now, visible, optical_target_aligned, optical_error))
+                returning = true;
+            /* Once below the scan pause rate, a remembered pass may resume
+             * before ordinary search damping exits at 0.060 rad/s. Never
+             * change the overspeed timer or start a new scan here. */
+            const float peak_yz = fmaxf(fabsf(g_core.rate[WHEEL_AXIS_Y]),
+                                        fabsf(g_core.rate[WHEEL_AXIS_Z]));
+            const bool resume_pass = s_step.retracing && returning && !s_recovery.fast_us &&
+                peak_yz <= STEP_HANDOVER_RAD_S && fabsf(g_core.rate[0]) <= STEP_HANDOVER_RAD_S;
+            step_damping = !reason && s_step.armed && !resume_pass &&
+                (action == TRACK_DAMP || peak_yz > STEP_HANDOVER_RAD_S);
+            optical_holding = (remembering || returning) &&
+                (action != TRACK_DAMP || resume_pass) && !reason;
             if (optical_holding && !returning) {
                 /* The IMU still measures attitude against the saved direction. */
                 track_ray_error(g_core.q, s_optical_memory.target_world, g_core.aim, optical_error);
@@ -722,6 +790,7 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                     !returning && !remembering && track_live_camera_fresh(now) && action != TRACK_DAMP && !reason,
                     g_core.rate[WHEEL_AXIS_Y], wheels[WHEEL_AXIS_Y].vel_rps,
                     &scan_wheel, &scan_hold_speed);
+                if (optical_scanning) s_step.scanning = true;
             }
             if (!visible) {
                 g_core.trk = optical_scanning ? CC_TRK_SEARCH : CC_TRK_COAST;
@@ -950,8 +1019,20 @@ static bool track_live_step(uint64_t now, cc_imu_status_t imu_status,
                     (s_recovery.previous == TRACK_POINT || optical_holding
                      ? optical_sign * optical_error[axis] : NAN);
                 const float body_rate = g_core.rate[axis];
+                if (step_damping && fabsf(body_rate) > STEP_HANDOVER_RAD_S) {
+                    /* Damping only. No stale speed latch, drive pulse or
+                     * zero-speed request. Reuse the existing capped brake. */
+                    *pulse = (track_horizontal_pulse_t){.braking = true};
+                    torque[axis] = track_horizontal_pulse(pulse, now, 0, NAN, body_rate,
+                                                          &s_optical_pulse_tuning[axis]);
+                    wheel->enable = 1;
+                    wheel->torque_max_nm = fabsf(torque[axis]);
+                    pulse->braking = false;
+                    continue;
+                }
                 const bool arrest = returning && fabsf(body_rate) > TRACK_POINT_SETTLED_RATE_RAD_S &&
-                    (s_recovery.previous == TRACK_DAMP || fabsf(error) <= TRACK_POINT_AXIS_HOLD_RAD);
+                    ((s_recovery.previous == TRACK_DAMP && !optical_holding) || fabsf(error) <= TRACK_POINT_AXIS_HOLD_RAD ||
+                     (s_step.retracing && error * body_rate < 0.0f));
                 if (arrest) pulse->braking = true;
                 wheel->enable = 1;
                 if (optical_scanning) {

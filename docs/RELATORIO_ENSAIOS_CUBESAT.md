@@ -1,5 +1,9 @@
 # CubeSat-AE — Integração e ensaios de bancada
 
+Para os ensaios de 15 de dezembro, consultar o [relatório final](report/CubeSat_AE.pdf) e o [registo das três tentativas](report/README.md).
+
+## Histórico
+
 Ensaios de 1 e 2 de dezembro. Perfil de bancada revisto em 3 de dezembro de 2026.
 
 ## Objetivo
