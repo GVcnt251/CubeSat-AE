@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'groundstation'))
 from PyQt5 import QtWidgets
@@ -30,6 +31,34 @@ class DashboardTests(unittest.TestCase):
     def click(self,text):
         next(b for b in self.window.findChildren(QtWidgets.QPushButton) if b.text()==text).click()
         return list(P.Parser().feed(self.link.frames[-1]))[0]
+
+    def test_console_visibility_and_alignment_sound_defaults(self):
+        for environment in (0, 1, 2):
+            with self.subTest(environment=environment):
+                window = self.window if environment == 0 else MainWindow(Link(), environment=environment)
+                if window is not self.window:
+                    self.addCleanup(window.close)
+                tabs = window.tabs
+                console_tab = next(index for index in range(tabs.count()) if tabs.tabText(index) == 'Consola')
+                self.assertEqual(tabs.isTabVisible(console_tab), environment == 0)
+                self.assertEqual(window.alignment_sound.isChecked(), environment != 0)
+
+    def test_alignment_sound_requires_a_recent_centred_detection(self):
+        window = self.window
+        window.pending_vis = P.Vision(0, 1, 1, 1, 160, 120, 2, -2, 40, 100, 10000)
+        window.vis_times.append(10.0)
+        with patch.object(window.alignment_tone, 'play') as play:
+            window._update_alignment_sound(10.0)
+            play.assert_not_called()
+            window.alignment_sound.setChecked(True)
+            window._update_alignment_sound(10.0)
+            play.assert_called_once()
+        with (
+            patch.object(window.alignment_tone, 'isPlaying', return_value=True),
+            patch.object(window.alignment_tone, 'stop') as stop,
+        ):
+            window._update_alignment_sound(10.6)
+            stop.assert_called_once()
 
     def test_commands_and_advanced_settings(self):
         for text,expected in (('X  -20°',(-20,0)),('X  +20°',(20,0)),('Y  -10°',(0,-10)),('Y  +10°',(0,10))):

@@ -10,10 +10,11 @@ import ipaddress
 import sys
 import time
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtMultimedia, QtWidgets
 
 import gs_protocol as P
 from gs_link import SerialJsonLink, SerialLink, UdpLink
@@ -21,6 +22,7 @@ from gs_wifi import FactoryWiFiLink
 from gs_instruments import Instruments, button, disabled
 
 HIST = 600  # amostras por gráfico (30 s a 20 Hz)
+ALIGNMENT_BAND_DEG = 2.0
 
 
 class PoseBuffer:
@@ -615,6 +617,15 @@ class MainWindow(QtWidgets.QMainWindow):
         rb = QtWidgets.QPushButton("RECALIBRAR (cubo parado!)")
         rb.clicked.connect(self.recalibrate)
         gl.addWidget(rb, 3, 0, 1, 3)
+        self.alignment_sound = QtWidgets.QCheckBox('Apito no PC (até 2°)')
+        self.alignment_sound.setChecked(self.environment != 0)
+        self.alignment_sound.setVisible(not self.read_only)
+        self.alignment_tone = QtMultimedia.QSoundEffect(self)
+        sound_file = Path(__file__).resolve().with_name('alignment-whistle.wav')
+        self.alignment_tone.setSource(QtCore.QUrl.fromLocalFile(str(sound_file)))
+        self.alignment_tone.setLoopCount(QtMultimedia.QSoundEffect.Infinite)
+        self.alignment_tone.setVolume(0.55)
+        gl.addWidget(self.alignment_sound, 4, 0, 1, 3)
         lay.addWidget(g)
 
         g = QtWidgets.QGroupBox('Empurrões'); gl = QtWidgets.QGridLayout(g)
@@ -1226,7 +1237,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.gimbal_status.setText('Pedido recusado. Seleciona IDLE; para memorizar repouso, espera que o cubo pare. Verifica os valores.')
             elif kind == "vision":
                 self.pending_vis = obj
-                self.vis_times.append(time.time())
+                self.vis_times.append(time.monotonic())
                 if self.img_every == 0:
                     self.last_vis = obj
             elif kind == "image":
@@ -1237,6 +1248,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.last_vis = self.pending_vis
                 got_image = True
 
+        self._update_alignment_sound(time.monotonic())
         self.instruments.refresh(now)
         # Atualiza o cursor amarelo em sincronia com a imagem (evita que o cursor se mova antes do corpo/frame)
         v = self.last_vis if self.img_every > 0 else self.pending_vis
@@ -1385,8 +1397,23 @@ class MainWindow(QtWidgets.QMainWindow):
         for label, value in zip(self.relative_labels, values):
             label.setText(value)
 
+    def _update_alignment_sound(self, now):
+        vision = self.pending_vis
+        should_play = (
+            not self.read_only and self.alignment_sound.isChecked()
+            and vision is not None and vision.found and vision.accepted
+            and self.vis_times and now - self.vis_times[-1] <= 0.5
+            and abs(vision.err_x) <= ALIGNMENT_BAND_DEG
+            and abs(vision.err_y) <= ALIGNMENT_BAND_DEG
+        )
+        if should_play and not self.alignment_tone.isPlaying():
+            self.alignment_tone.play()
+        elif not should_play and self.alignment_tone.isPlaying():
+            self.alignment_tone.stop()
+
     def closeEvent(self, e):
         self.timer.stop()
+        self.alignment_tone.stop()
         self.cube3d.animation.stop()
         self._toggle_log(False)
         self.link.close()

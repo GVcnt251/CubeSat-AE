@@ -494,7 +494,8 @@ class Instruments:
         row.addWidget(firmware)
         col.addLayout(row)
         col.addStretch()
-        self.window.tabs.addTab(page,'Consola')
+        console_tab = self.window.tabs.addTab(page, 'Consola')
+        self.window.tabs.setTabVisible(console_tab, self.window.environment == 0)
 
     def choose_file(self):
         from pathlib import Path
