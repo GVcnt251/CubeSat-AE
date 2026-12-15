@@ -105,7 +105,76 @@ static void check_return(int axis, int sign, bool visible) {
     tick(0,2,159.5f,true);
     assert(g_core.trk == CC_TRK_LOCKED && !s_return.active);
 }
+static void check_step(int axis, int sign) {
+    start();
+    const float rate=sign*.25f;
+    for (int i=0;i<5;++i) observe(axis,rate,0,false);
+    observe(axis,rate,.09f,true);
+    assert(s_step.armed && !s_step.retracing);
+    const uint64_t first=s_step.frame_us;
+    for(int i=1;i<10;i++) tick(axis==1?rate:0,0,0,true);
+    observe(axis,rate,.08f,true);
+    assert(s_step.frame_us>first);
+    unsigned k=(g_core.head+CC_HIST-3)%CC_HIST;
+    assert(g_core.hist_t[k]==g_core.last_capture);
+    assert(!memcmp(s_step.q,g_core.hist_q[k],sizeof s_step.q));
+    float v=rate;
+    bool reversed=false;
+    for (int i=0;i<590;i++) {
+        gyro_z=axis==2?v:0;
+        tick(axis==1?v:0,i%10==0?1:0,0,true);
+        assert(s_step.retracing && g_core.mode==CC_MODE_TRACK && g_core.trk==CC_TRK_COAST);
+        float delta[3];
+        cc3_rotation_error(g_core.q,s_step.q,delta);
+        if (v*sign<0) reversed=true;
+        if (reversed && fabsf(delta[axis])<.03f) break;
+        v-=ff[axis]*.005f/.020f;
+        assert(i<589);
+    }
+    assert(reversed);
+    observe(axis,v,.10f,true);
+    assert(!s_step.armed && !s_step.retracing && g_core.trk==CC_TRK_LOCKED);
+    assert(fabsf(g_core.tlm.axis[axis].target_err)>TRACK_POINT_AXIS_HOLD_RAD);
+    gyro_z=0;
+    printf("PASS: last exposure, reversal, off-centre handover axis %d sign %d\n",axis,sign);
+}
+static void check_damping(int axis, int sign) {
+    start();
+    /* Prescribed rates from the bench trace. These check command selection,
+       not a prediction of the physical response to torque. */
+    const float rates[]={.8154f,1.1855f,1.0118f,1.25f};
+    for (int i=0;i<4;i++) {
+        float rate=sign*rates[i];
+        observe(axis,rate,.09f,i%2==0);
+        assert(g_core.mode==CC_MODE_TRACK && s_recovery.previous==TRACK_DAMP);
+        assert(s_step.armed && s_step.retracing==(i!=0));
+        assert(ff[axis]*rate>0 && fabsf(ff[axis])<=.018f && kd[axis]==0);
+        assert(out.axis[axis].enable && out.axis[axis].torque_max_nm==fabsf(ff[axis]));
+    }
+    observe(axis,sign*.09f,0,false);
+    assert(!s_recovery.fast_us && s_recovery.previous==TRACK_DAMP);
+    assert(s_step.retracing && ff[axis]*sign>0);
+    observe(axis,sign*.04f,.09f,true);
+    assert(!s_step.armed && g_core.trk==CC_TRK_LOCKED);
+    gyro_z=0;
+    printf("PASS: damping, fast glimpse and recovery axis %d sign %d\n",axis,sign);
+}
 int main(void) {
+    for(int axis=1;axis<=2;axis++) for(int sign=-1;sign<=1;sign+=2) check_damping(axis,sign);
+    for(int axis=1;axis<=2;axis++) for(int sign=-1;sign<=1;sign+=2) check_step(axis,sign);
+    start();
+    observe(1,.03f,.12f,true);
+    assert(!s_step.armed && g_core.trk==CC_TRK_LOCKED && ff[1]==0);
+    start();
+    observe(1,.03f,-.12f,true);
+    assert(!s_step.armed && g_core.trk==CC_TRK_LOCKED && ff[1]!=0);
+    start();
+    observe(1,.16f,.12f,true);
+    for(int i=1;i<600;i++) tick(0,1,0,true);
+    assert(s_step.retracing && g_core.trk==CC_TRK_COAST);
+    tick(0,1,0,true);
+    assert(!s_step.armed && g_core.trk==CC_TRK_SEARCH);
+    puts("PASS: slow handover and bounded search resumption");
     for (int axis=1; axis<=2; ++axis)
         for (int sign=-1; sign<=1; sign+=2) {
             check_return(axis,sign,false);
