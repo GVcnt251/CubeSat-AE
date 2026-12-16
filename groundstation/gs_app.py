@@ -636,8 +636,10 @@ class MainWindow(QtWidgets.QMainWindow):
         session = QtWidgets.QGroupBox('Sessão')
         form = QtWidgets.QVBoxLayout(session)
         self.environment_selector = QtWidgets.QComboBox()
-        self.environment_selector.addItems(['Simulação', 'CubeSat · Wi-Fi', 'CubeSat · USB'])
-        self.environment_selector.setCurrentIndex(self.environment)
+        self.environment_selector.addItem('Simulação', 0)
+        self.environment_selector.addItem('CubeSat · Wi-Fi', 1)
+        self.environment_selector.setPlaceholderText('Seleciona um ambiente')
+        self.environment_selector.setCurrentIndex(self.environment_selector.findData(self.environment))
         self.environment_selector.activated[int].connect(self._choose_connection)
         form.addWidget(QtWidgets.QLabel('Ambiente'))
         form.addWidget(self.environment_selector)
@@ -662,18 +664,19 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addWidget(session_note)
         lay.addWidget(session)
 
-        target = QtWidgets.QGroupBox('Cor do alvo · futuro')
-        target_layout = QtWidgets.QVBoxLayout(target)
-        self.target_color_button = QtWidgets.QPushButton('Ponto preto')
-        self.target_color_button.setCheckable(True)
-        self.target_color_button.setToolTip('Pré-visualização da seleção. Ainda não altera o detetor nem envia comandos.')
-        self.target_color_button.toggled.connect(self._preview_target_color)
-        target_layout.addWidget(self.target_color_button)
-        target_note = QtWidgets.QLabel('Seleção visual apenas. A deteção atual continua a procurar o ponto preto.')
-        target_note.setWordWrap(True)
-        target_note.setStyleSheet('color: #748398; font-size: 11px;')
-        target_layout.addWidget(target_note)
-        lay.addWidget(target)
+        if self.environment == 2:
+            target = QtWidgets.QGroupBox('Cor do alvo · futuro')
+            target_layout = QtWidgets.QVBoxLayout(target)
+            self.target_color_button = QtWidgets.QPushButton('Ponto preto')
+            self.target_color_button.setCheckable(True)
+            self.target_color_button.setToolTip('Pré-visualização da seleção. Ainda não altera o detetor nem envia comandos.')
+            self.target_color_button.toggled.connect(self._preview_target_color)
+            target_layout.addWidget(self.target_color_button)
+            target_note = QtWidgets.QLabel('Seleção visual apenas. A deteção atual continua a procurar o ponto preto.')
+            target_note.setWordWrap(True)
+            target_note.setStyleSheet('color: #748398; font-size: 11px;')
+            target_layout.addWidget(target_note)
+            lay.addWidget(target)
 
         g = QtWidgets.QGroupBox("Modo"); gl = QtWidgets.QGridLayout(g)
         g.setEnabled(not self.read_only)
@@ -694,7 +697,7 @@ class MainWindow(QtWidgets.QMainWindow):
         rb.clicked.connect(self.recalibrate)
         gl.addWidget(rb, 3, 0, 1, 3)
         self.alignment_sound = QtWidgets.QCheckBox('Apito no PC (até 2°)')
-        self.alignment_sound.setChecked(True)
+        self.alignment_sound.setChecked(self.environment != 0)
         self.alignment_sound.setVisible(not self.read_only)
         self.alignment_tone = QtMultimedia.QSoundEffect(self)
         sound_file = Path(__file__).resolve().with_name('alignment-whistle.wav')
@@ -747,7 +750,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f'Ligação interrompida: {exc}. Volta a selecionar o transporte.')
 
     def _choose_connection(self, index):
-        self.environment_selector.setCurrentIndex(self.environment)
+        self.environment_selector.setCurrentIndex(self.environment_selector.findData(self.environment))
         if index == self.environment == 0:
             return
         dialog = QtWidgets.QInputDialog
@@ -771,38 +774,6 @@ class MainWindow(QtWidgets.QMainWindow):
                         return
                     link = UdpLink(host, port)
                     label = f'Wi-Fi · {host}:{port}'
-            elif index == 2:
-                from serial.tools import list_ports
-                ports = [port.device for port in sorted(list_ports.comports(), key=lambda port: port.vid is None)]
-                name, ok = dialog.getItem(self, 'USB do CubeSat', 'Porta série (por exemplo COM5)', ports, 0, True)
-                if not ok or not name.strip():
-                    return
-                protocol, ok = dialog.getItem(
-                    self, 'USB do CubeSat', 'Formato da telemetria',
-                    ['JSON · firmware atual (só leitura)', 'TMTC · binário'], 0, False)
-                if not ok:
-                    return
-                json_mode = protocol.startswith('JSON')
-                link_type = SerialJsonLink if json_mode else SerialLink
-                default_baud = 115200 if json_mode else 921600
-                baud, ok = dialog.getInt(self, 'USB do CubeSat', 'Velocidade (baud)', default_baud, 1, 4000000)
-                if not ok:
-                    return
-                port = name.strip()
-                current = getattr(self.link, 'ser', None)
-                same_port = current is not None and current.port.casefold() == port.casefold()
-                if same_port:
-                    current.close()
-                try:
-                    link = link_type(port, baud)
-                except OSError:
-                    if same_port:
-                        try:
-                            current.open()
-                        except OSError as exc:
-                            self._connection_error(exc)
-                    raise
-                label = f'USB {"JSON" if json_mode else "TMTC"} · {port} · {baud} baud'
             else:
                 link = UdpLink(port=self.simulation_port)
                 label = 'Simulação'

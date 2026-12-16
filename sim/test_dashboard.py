@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import struct
 import sys
+import time
 import unittest
 from unittest.mock import Mock, patch
 os.environ.setdefault('QT_QPA_PLATFORM','offscreen')
@@ -181,6 +182,108 @@ class DashboardTests(unittest.TestCase):
                 link.poll.return_value = []
                 w.tick()
                 self.assertIsNone(cube.pointing_geometry()[1])
+
+    def test_display_controls_by_environment(self):
+        for environment in (0, 1, 2):
+            with self.subTest(environment=environment):
+                w = self.window if environment == 0 else MainWindow(Link(), environment=environment)
+                if w is not self.window:
+                    self.addCleanup(w.close)
+                selector = w.environment_selector
+                self.assertEqual([selector.itemText(i) for i in range(selector.count())],
+                                 ['Simulação', 'CubeSat · Wi-Fi'])
+                self.assertEqual(selector.currentIndex(), environment if environment < 2 else -1)
+                console_tab = next(i for i in range(w.tabs.count()) if w.tabs.tabText(i) == 'Consola')
+                self.assertEqual(w.tabs.isTabVisible(console_tab), environment == 0)
+                self.assertEqual(w.alignment_sound.isChecked(), environment != 0)
+                target_selector = [box for box in w.findChildren(QtWidgets.QGroupBox)
+                                   if box.title() == 'Cor do alvo · futuro']
+                self.assertEqual(len(target_selector), int(environment == 2))
+
+    def test_chart_panel_selects_x_and_y_series_after_numeric_telemetry(self):
+        w = self.window
+        instruments = w.instruments
+        w.show()
+        w.tabs.setCurrentWidget(instruments.charts)
+        next(button for button in instruments.charts.findChildren(QtWidgets.QPushButton)
+             if button.text() == '+ Painel').click()
+        number = max(instruments.panels)
+        panel, canvas, x_field, _ = instruments.panels[number]
+        fields = {field.accessibleName(): field for field in panel.findChildren(QtWidgets.QComboBox)}
+        x_key = ('Bateria', 'Tensão recebida')
+        y_key = ('IMU', 'Velocidade X')
+
+        def select(field, key):
+            index = next(i for i in range(field.count()) if field.itemData(i) == key)
+            field.setCurrentIndex(index)
+
+        self.assertEqual(x_field.currentText(), 'Tempo (s)')
+        y_field = fields['Série em Y']
+        self.assertEqual((x_field.count(), y_field.count()), (1, 1))
+
+        now = time.monotonic()
+        instruments.put(*x_key, None, now - 1.5)
+        instruments.put(*y_key, float('nan'), now - 1.5)
+        instruments.put('Controlo', 'Modo atual', 'IDLE', now - 1.5)
+        self.assertEqual((x_field.count(), y_field.count()), (1, 1))
+
+        instruments.put(*x_key, 24.0, now - 1)
+        instruments.put(*y_key, 3.0, now - .9)
+        instruments.put(*x_key, 22.0, now - .7)
+        instruments.put(*y_key, 4.0, now - .6)
+        self.assertEqual((x_field.count(), y_field.count()), (3, 3))
+        select(x_field, x_key)
+        select(y_field, y_key)
+        fields['Eixo da série em Y'].setCurrentText('Y2')
+        buttons = {button.text(): button for button in panel.findChildren(QtWidgets.QPushButton)}
+        buttons['Adicionar série'].click()
+        self.assertEqual(instruments.routes[y_key], {2: 1, number: 2})
+
+        instruments.draw_plots()
+        base, y_axis = canvas.figure.axes
+        self.assertIn('Tensão recebida', base.get_xlabel())
+        self.assertEqual(y_axis.get_ylabel(), 'Y2 (°/s)')
+        line, = y_axis.lines
+        self.assertEqual(list(line.get_xdata()), [24.0, 22.0])
+        self.assertEqual(list(line.get_ydata()), [3.0, 4.0])
+
+        buttons['Retirar série'].click()
+        self.assertEqual(instruments.routes[y_key], {2: 1})
+        self.assertFalse(canvas.figure.axes[0].lines)
+
+    def test_tmtc_telemetry_shows_only_reported_fields(self):
+        link = Mock(spec=UdpLink, seq=42, n_rx=0, n_tx=0, connected=True)
+        w = MainWindow(link, environment=1)
+        self.addCleanup(w.close)
+        instruments = w.instruments
+        _, _, x_field, _ = instruments.panels[1]
+        charge = ('Bateria', 'Carga')
+        current = ('Motor X', 'Corrente Iq')
+        self.assertNotIn(('USB JSON', 'Estado'), instruments.items)
+        self.assertTrue(instruments.items[charge].isHidden())
+        self.assertFalse(any(x_field.itemData(i) == charge for i in range(x_field.count())))
+
+        ok = P.WheelReading(3, 0, 0, 123.0, .02, -2.0, 13.4, 33.25, .75)
+        stale = P.WheelReading(0, 0, 0, 200.0, 0, 0, 0, 0, 0)
+        state = P.State(1000, 1, 0, 8, 0, 0, 0, 0, 0, 123, 0, .02, 13.3, 0, 1)
+        link.poll.return_value = [
+            ('state', state), ('state3', (0, 1, (state,) * 3)),
+            ('wheel_diagnostics', P.WheelDiagnostics(False, 1000, .1, (ok, stale, stale))),
+        ]
+        w.tick()
+        for key, reading in ((current, '0.75'), (('Motor X', 'Temperatura'), '33.25'),
+                             (('Motor X', 'Tensão'), '13.4'), (('Motor X', 'Falha'), '0'),
+                             (('IMU', 'Estado IMU'), 'OK')):
+            self.assertFalse(instruments.items[key].isHidden())
+            self.assertEqual(instruments.items[key].text(1), reading)
+        self.assertTrue(instruments.items[('Motor Y', 'Temperatura')].isHidden())
+        self.assertTrue(instruments.items[charge].isHidden())
+        self.assertTrue(any(x_field.itemData(i) == current for i in range(x_field.count())))
+
+        link.poll.return_value = [('wheel_diagnostics', P.WheelDiagnostics(False, 1000, .1, (stale,) * 3))]
+        instruments.last_refresh = 0
+        w.tick()
+        self.assertEqual(instruments.items[current].text(1), '—')
 
     def test_alignment_whistle_starts_and_stops_on_the_pc(self):
         link = Mock(spec=UdpLink, seq=42, n_rx=0, n_tx=0, connected=True)
