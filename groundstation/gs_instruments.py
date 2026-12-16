@@ -1,4 +1,5 @@
 """Operational telemetry and workstation controls for the PyQt ground station."""
+from bisect import bisect_right
 from collections import defaultdict, deque
 import math
 import time
@@ -11,23 +12,22 @@ from matplotlib.figure import Figure
 import gs_protocol as P
 
 
-# A missing value stays blank until its source reports it.
 GROUPS = {
-    'Identificação': 'Nome|MAC|Firmware|Build|ESP-IDF|Partição|Tempo ligado@s|Memória livre@kB|Memória mínima@kB|Flash / PSRAM|Módulos',
-    'Wi-Fi e ligação': 'SSID|Endereço|Clientes|Sinal do cliente@dBm|Sinal da rede@dBm|Páginas abertas|Telemetria recebida@Hz|Pacotes perdidos|Latência PING@ms|Imagens recebidas@Hz|Tramas RX|Tramas TX',
-    'IMU': 'Velocidade X@°/s|Velocidade Y@°/s|Velocidade Z@°/s|Aceleração X@m/s²|Aceleração Y@m/s²|Aceleração Z@m/s²',
-    'USB JSON': 'Estado|Validade|Taxa X|Taxa Y|Taxa Z|Acelerómetro@Hz|Giro bruto X@°/s|Giro bruto Y@°/s|Giro bruto Z@°/s',
+    'Identificação': 'Tempo ligado@s',
+    'Ligação': 'Endereço|Telemetria recebida@Hz|Latência PING@ms|Imagens recebidas@Hz|Tramas RX|Tramas TX',
+    'IMU': 'Estado IMU|Velocidade X@°/s|Velocidade Y@°/s|Velocidade Z@°/s|Aceleração X@m/s²|Aceleração Y@m/s²|Aceleração Z@m/s²',
+    'USB JSON': 'Estado|Validade|Taxa X@°/s|Taxa Y@°/s|Taxa Z@°/s|Acelerómetro@Hz|Giro bruto X@°/s|Giro bruto Y@°/s|Giro bruto Z@°/s',
     'Magnetómetro': 'Campo X@µT|Campo Y@µT|Campo Z@µT|Magnitude@µT',
     'Atitude': 'Roll@°|Pitch@°|Yaw@°|Roll (acelerómetro)@°|Pitch (acelerómetro)@°|Quaternion w|Quaternion x|Quaternion y|Quaternion z|Erro X@°|Erro Y@°|Erro Z@°',
     'Bateria': 'Tensão recebida@V|Tensão bruta@V|Carga@%|Limiar local@V|Alarme local',
-    'Controlo': 'Período@ms|Pior período@ms|Modo atual|Modo pedido|Roda no limite|Flags',
+    'Controlo': 'Modo atual|Modo pedido|Roda no limite|Flags',
     'CAN-FD': 'Tramas enviadas|Tramas recebidas|Tramas perdidas',
-    'Câmara': 'Capturas|Capturas falhadas|Imagens enviadas|Dados enviados@kB|Tempo de captura@ms|Tempo JPEG@ms|Luminância média|Luminância máxima|Foco|Campo horizontal@°|Resolução recebida|Última imagem@kB',
+    'Câmara': 'Luminância média|Luminância máxima|Campo horizontal@°|Resolução recebida|Última imagem@kB',
     'Deteção': 'Alvo detetado|Mensagens com alvo|Processamento@ms|Luminância máxima|Píxeis acima do limiar@px|Área detetada@px|Ângulo ao eixo@°|Ângulo X@°|Ângulo Y@°|Centro U@px|Centro V@px|Limiares',
     'Buzzer local': 'Modo|Ativo',
 }
 for axis in 'XYZ':
-    GROUPS['Motor ' + axis] = 'Velocidade@rpm|Modo de comando|Referência recebida@rpm|Binário@N·m|Corrente Iq@A|Tensão@V|Temperatura@°C|Posição@rev|Modo moteus|Falha'
+    GROUPS['Motor ' + axis] = 'Estado CAN|Velocidade@rpm|Referência recebida@rpm|Binário@N·m|Corrente Iq@A|Tensão@V|Temperatura@°C|Posição@rev|Modo moteus|Falha'
 
 USB_WHEEL_STATES = {
     'ok': 'Telemetria recebida',
@@ -37,6 +37,10 @@ USB_WHEEL_STATES = {
     'queue_recovery_failed': 'Falha na fila de transmissão',
 }
 USB_WHEEL_PRECISION = {'Velocidade': 3, 'Binário': 6, 'Posição': 6}
+DEFAULT_CHART_PANELS = {
+    **{('Motor ' + axis, 'Velocidade'): 1 for axis in 'XYZ'},
+    **{('IMU', 'Velocidade ' + axis): 2 for axis in 'XYZ'},
+}
 
 
 def button(text, slot=None):
@@ -66,6 +70,8 @@ class Instruments:
         self.window = window
         self.monitor_group = 'Wi-Fi de fábrica' if window.factory_wifi else 'USB JSON'
         self.items, self.units, self.latest = {}, {}, {}
+        self.observed = set()
+        self.new_readings = False
         self.history = defaultdict(lambda: deque(maxlen=3600))
         self.routes, self.panels = {}, {}
         self.next_panel = 1
@@ -88,11 +94,12 @@ class Instruments:
         self.tree.setHeaderLabels(['Grandeza', 'Leitura', 'Unidade', 'Gráfico'])
         self.tree.setAlternatingRowColors(True)
         for group, fields in GROUPS.items():
-            if group == 'USB JSON' and window.factory_wifi:
-                group = self.monitor_group
-                fields = 'Estado|Validade|Taxa X|Taxa Y|Taxa Z'
-            if window.read_only and group.startswith('Motor '):
-                fields = 'Estado CAN|' + fields
+            if group == 'USB JSON':
+                if not window.read_only:
+                    continue
+                if window.factory_wifi:
+                    group = self.monitor_group
+                    fields = 'Estado|Validade|Taxa X@°/s|Taxa Y@°/s|Taxa Z@°/s'
             parent = W.QTreeWidgetItem(self.tree, [group])
             for field in fields.split('|'):
                 name, _, unit = field.partition('@')
@@ -106,20 +113,20 @@ class Instruments:
         self.tree.itemClicked.connect(self.choose_plot)
         self.monitor = W.QWidget()
         layout = W.QVBoxLayout(self.monitor)
-        search = W.QLineEdit()
-        search.setPlaceholderText('Filtrar telemetria por grupo, nome ou unidade…')
-        search.textChanged.connect(self.filter)
-        layout.addWidget(search)
+        self.search = W.QLineEdit()
+        self.search.setPlaceholderText('Filtrar telemetria por grupo, nome ou unidade…')
+        self.search.textChanged.connect(self.filter)
+        layout.addWidget(self.search)
         layout.addWidget(self.tree)
         window.tabs.addTab(self.monitor, 'Telemetria')
         self.build_charts()
         self.build_console()
-        for number, group, field in [(1, 'Motor '+a, 'Velocidade') for a in 'XYZ'] + [(2,'IMU','Velocidade '+a) for a in 'XYZ']:
-            self.assign((group, field), number, 1)
+        self.filter('')
 
     def filter(self, query):
         for key, item in self.items.items():
-            item.setHidden(query.casefold() not in ' '.join((*key, self.units[key])).casefold())
+            matches = query.casefold() in ' '.join((*key, self.units[key])).casefold()
+            item.setHidden(key not in self.observed or not matches)
         for i in range(self.tree.topLevelItemCount()):
             parent = self.tree.topLevelItem(i)
             parent.setHidden(all(parent.child(j).isHidden() for j in range(parent.childCount())))
@@ -131,7 +138,19 @@ class Instruments:
         if isinstance(value, (int, float)):
             if not math.isfinite(value):
                 return
-            self.history[key].append((now, value))
+            samples = self.history[key]
+            if not samples:
+                for _, _, x_field, y_field in self.panels.values():
+                    self.add_chart_field(key, x_field, y_field)
+                panel = DEFAULT_CHART_PANELS.get(key)
+                if panel in self.panels:
+                    unit = self.units[key]
+                    if self.axis_units(panel, excluding=key).get(1, unit) == unit:
+                        self.assign(key, panel, 1)
+            samples.append((now, value))
+        if value is not None and key not in self.observed:
+            self.observed.add(key)
+            self.new_readings = True
         self.latest[key] = (now, value)
 
     def _monitor_wheel(self, axis, status, readings, now):
@@ -151,6 +170,7 @@ class Instruments:
             self.put('IMU', 'Velocidade ' + axis, gyro, now)
             self.put('IMU', 'Aceleração ' + axis, accel, now)
             self.put('Magnetómetro', 'Campo ' + axis, mag, now)
+        self.put('Magnetómetro', 'Magnitude', math.hypot(*data.mag), now)
         for field, value in zip(('Tensão recebida', 'Tensão bruta', 'Carga'), data.battery):
             self.put('Bateria', field, value if math.isfinite(value) and data.battery[0] > 0 else None, now)
         for field, value in zip(('Tramas enviadas', 'Tramas recebidas', 'Tramas perdidas'), data.can):
@@ -172,19 +192,34 @@ class Instruments:
                         ('Temperatura', obj.temperature_c), ('Posição', obj.position_rev),
                         ('Modo moteus', obj.mode), ('Falha', obj.fault))
             self._monitor_wheel(obj.axis, USB_WHEEL_STATES[obj.status], readings, now)
+        elif kind == 'wheel_diagnostics':
+            for axis, wheel in zip('XYZ', obj.wheels):
+                recent = bool(wheel.flags & 2)
+                status = 'Sem dados CAN recentes'
+                if recent:
+                    status = 'Telemetria recebida' if wheel.flags & 1 else 'Resposta CAN inválida'
+                readings = (('Posição', wheel.position), ('Tensão', wheel.volts),
+                            ('Temperatura', wheel.temp), ('Corrente Iq', wheel.iq),
+                            ('Modo moteus', wheel.mode), ('Falha', wheel.fault))
+                if now - self.last_vector >= 1:
+                    readings += (('Velocidade', wheel.rpm), ('Binário', wheel.torque))
+                self._monitor_wheel(axis, status, ((name, value if recent else None)
+                                                   for name, value in readings), now)
         elif kind == 'wifi_telemetry':
             self._factory_telemetry(obj, now)
         elif kind == 'state':
             self.state_times.append(now)
-            put('Bateria','Tensão recebida',obj.vbat)
+            put('Bateria', 'Tensão recebida', obj.vbat if obj.vbat > 0 else None)
             put('Identificação','Tempo ligado',obj.t_ms/1000)
             put('Controlo','Modo atual',P.MODES.get(obj.mode, str(obj.mode)))
             put('Controlo','Flags',hex(obj.flags))
             put('Controlo','Roda no limite','Sim' if obj.flag(1) else 'Não')
-            put('Motor Z','Velocidade',obj.wheel_rpm)
-            put('Motor Z','Referência recebida',obj.wheel_cmd_rpm)
-            put('Motor Z','Binário',obj.torque)
-            put('Atitude','Yaw',obj.heading)
+            if now - self.last_vector >= 1:
+                put('Motor Z', 'Velocidade', obj.wheel_rpm)
+                put('Motor Z', 'Referência recebida', obj.wheel_cmd_rpm)
+                put('Motor Z', 'Binário', obj.torque)
+                if obj.flag(3):
+                    put('Atitude', 'Yaw', obj.heading)
         elif kind in ('state3', 'sim3'):
             if kind == 'state3':
                 status, mask, states = obj
@@ -192,8 +227,7 @@ class Instruments:
                 self.motor_mask = mask if status == 0 else 0
                 self.wheel_states = states
                 self.last_vector = now
-                if status != 0:
-                    return
+                put('IMU', 'Estado IMU', {0: 'OK', 1: 'Indisponível', 2: 'Recalibração necessária'}.get(status, str(status)))
                 angles, rates, errors, speeds, refs, torques = (
                     tuple(getattr(s, attr) for s in states)
                     for attr in ('heading','rate','err','wheel_rpm','wheel_cmd_rpm','torque'))
@@ -203,13 +237,15 @@ class Instruments:
                 speeds, refs, torques = obj.wheels, obj.commands, obj.torques
             for i, axis in enumerate('XYZ'):
                 group = 'Motor ' + axis
-                if mask & (1 << i):
-                    put(group,'Velocidade',speeds[i])
-                    put(group,'Referência recebida',refs[i])
-                    put(group,'Binário',torques[i])
-                put('IMU','Velocidade '+axis,rates[i])
-                put('Atitude','Erro '+axis,errors[i])
-            self.attitude(angles, now)
+                valid_wheel = bool(mask & (1 << i))
+                put(group, 'Velocidade', speeds[i] if valid_wheel else None)
+                put(group, 'Referência recebida', refs[i])
+                put(group, 'Binário', torques[i] if valid_wheel else None)
+                if kind == 'sim3' or status == 0:
+                    put('IMU', 'Velocidade ' + axis, rates[i])
+                    put('Atitude', 'Erro ' + axis, errors[i])
+            if kind == 'sim3' or (status == 0 and all(s.flag(3) and s.mode != 0 for s in states)):
+                self.attitude(angles, now)
         elif kind == 'gimbal':
             self.attitude(obj.attitude, now)
         elif kind == 'vision':
@@ -225,7 +261,7 @@ class Instruments:
         elif kind == 'camera':
             put('Câmara','Campo horizontal',obj.hfov)
         elif kind == 'ack' and self.echo and tuple(obj[:2]) == (P.TC_PING, self.echo[0]):
-            put('Wi-Fi e ligação','Latência PING',(now-self.echo[1])*1000)
+            put('Ligação', 'Latência PING', (now-self.echo[1])*1000)
             self.echo = None
         elif kind == 'ack' and obj[0] == 0x89:
             self.manual_status.setText('Referências aceites.' if obj[2]==0 else 'Referências recusadas pelo cubo.')
@@ -259,7 +295,7 @@ class Instruments:
             return
         for group, names, values in (
                 ('Atitude', angle_names, angles), ('Atitude', q_names, sample.q),
-                (self.monitor_group, rate_names, sample.rates)):
+                (self.monitor_group, rate_names, map(math.degrees, sample.rates))):
             for name, value in zip(names, values):
                 self.put(group, name, value, now)
 
@@ -323,47 +359,109 @@ class Instruments:
         self.pause = button('Pausa')
         self.pause.setCheckable(True)
         bar.addWidget(self.pause)
-        bar.addWidget(button('+ Painel',self.add_panel))
+        bar.addWidget(button('+ Painel', lambda: self.add_panel(scroll=True)))
         bar.addStretch()
         col.addLayout(bar)
-        scroll = W.QScrollArea()
-        scroll.setWidgetResizable(True)
+        self.chart_scroll = W.QScrollArea()
+        self.chart_scroll.setWidgetResizable(True)
         inner = W.QWidget()
         self.chart_layout = W.QVBoxLayout(inner)
         self.chart_layout.setAlignment(QtCore.Qt.AlignTop)
-        scroll.setWidget(inner)
-        col.addWidget(scroll)
+        self.chart_scroll.setWidget(inner)
+        col.addWidget(self.chart_scroll)
         self.window.tabs.addTab(self.charts,'Gráficos')
         self.add_panel()
         self.add_panel()
 
-    def add_panel(self):
+    def add_panel(self, scroll=False):
         number = self.next_panel
         self.next_panel += 1
         box = W.QGroupBox(f'Painel {number}')
         layout = W.QVBoxLayout(box)
-        layout.addWidget(button('Remover painel',lambda: self.remove_panel(number)), 0, QtCore.Qt.AlignRight)
+        controls = W.QHBoxLayout()
+        x_field = W.QComboBox()
+        x_field.addItem('Tempo (s)')
+        y_field = W.QComboBox()
+        y_field.addItem('Escolher grandeza…')
+        for key in self.units:
+            if self.history.get(key):
+                self.add_chart_field(key, x_field, y_field)
+        y_axis = W.QComboBox()
+        y_axis.addItems(['Y1', 'Y2', 'Y3', 'Y4'])
+        add = button('Adicionar série', lambda: self.add_panel_series(number, y_field, y_axis))
+        remove = button('Retirar série', lambda: self.remove_panel_series(number, y_field))
+        for label, field in (('Eixo X', x_field), ('Série em Y', y_field)):
+            caption = W.QLabel(label)
+            caption.setBuddy(field)
+            field.setAccessibleName(label)
+            field.setSizeAdjustPolicy(W.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            field.setMinimumContentsLength(12)
+            controls.addWidget(caption)
+            controls.addWidget(field, 1)
+        y_axis.setAccessibleName('Eixo da série em Y')
+        controls.addWidget(y_axis)
+        controls.addWidget(add)
+        controls.addWidget(remove)
+        controls.addWidget(button('Remover painel', lambda: self.remove_panel(number)))
+        layout.addLayout(controls)
         canvas = FigureCanvasQTAgg(Figure(figsize=(7,2.4)))
         canvas.setMinimumHeight(225)
         layout.addWidget(canvas)
         self.chart_layout.addWidget(box)
-        self.panels[number] = (box,canvas)
-        self.draw_plots()
+        self.panels[number] = (box, canvas, x_field, y_field)
+        x_field.currentIndexChanged.connect(lambda: self.draw_plots(force=True))
+        self.draw_plots(force=scroll)
+        if scroll:
+            self.chart_layout.activate()
+            self.chart_scroll.ensureWidgetVisible(box)
+
+    def add_chart_field(self, key, x_field, y_field):
+        unit = self.units[key]
+        label = ' · '.join(key) + (f' ({unit})' if unit else '')
+        x_field.addItem(label, key)
+        y_field.addItem(label, key)
+
+    def add_panel_series(self, number, field, axis_selector):
+        key = field.currentData()
+        if key is None:
+            field.showPopup()
+            return
+        axis = axis_selector.currentIndex() + 1
+        unit = self.axis_units(number, excluding=key).get(axis, self.units[key])
+        if unit != self.units[key]:
+            W.QMessageBox.information(self.charts, 'Unidades do gráfico',
+                                      f'Y{axis} já usa {unit or "grandezas sem unidade"}. Escolhe outro eixo Y.')
+            return
+        self.assign(key, number, axis)
+        self.draw_plots(force=True)
+
+    def remove_panel_series(self, number, field):
+        key = field.currentData()
+        if number in self.routes.get(key, {}):
+            self.assign(key, number, None)
+            self.draw_plots(force=True)
 
     def remove_panel(self, number):
-        box, _ = self.panels.pop(number)
+        box, _, _, _ = self.panels.pop(number)
         box.deleteLater()
-        for key, route in list(self.routes.items()):
-            if route[0] == number:
-                self.assign(key,None,None)
+        for key, assignments in list(self.routes.items()):
+            if number in assignments:
+                self.assign(key, number, None)
 
     def assign(self, key, panel, axis):
         if panel is None:
-            self.routes.pop(key,None)
-            self.items[key].setText(3,'Escolher…')
+            self.routes.pop(key, None)
+        elif axis is None:
+            assignments = self.routes[key]
+            del assignments[panel]
+            if not assignments:
+                del self.routes[key]
         else:
-            self.routes[key] = (panel,axis)
-            self.items[key].setText(3,f'P{panel} · Y{axis}')
+            self.routes.setdefault(key, {})[panel] = axis
+        assignments = self.routes.get(key, {})
+        label = ', '.join(f'P{number} · Y{axis}' for number, axis in assignments.items())
+        self.items[key].setText(3, label or 'Escolher…')
+        self.items[key].setToolTip(3, label)
 
     def choose_plot(self,item,column):
         key = item.data(0,QtCore.Qt.UserRole)
@@ -371,10 +469,10 @@ class Instruments:
             return
         key = tuple(key)
         menu = W.QMenu(self.tree)
-        menu.addAction('Retirar do gráfico',lambda: self.assign(key,None,None))
+        menu.addAction('Retirar de todos os painéis', lambda: self.assign(key, None, None))
         for number in self.panels:
             sub = menu.addMenu(f'Painel {number}')
-            units = {axis:self.units[k] for k,(n,axis) in self.routes.items() if n==number and k!=key}
+            units = self.axis_units(number, excluding=key)
             for axis in range(1,5):
                 unit = units.get(axis, self.units[key])
                 action = sub.addAction(f'Y{axis} · {unit or "sem unidade"}',lambda _,n=number,a=axis:self.assign(key,n,a))
@@ -382,31 +480,55 @@ class Instruments:
         from PyQt5.QtGui import QCursor
         menu.exec_(QCursor.pos())
 
-    def draw_plots(self):
-        if self.pause.isChecked() or not self.charts.isVisible():
+    def axis_units(self, panel, excluding):
+        return {assignments[panel]: self.units[key] for key, assignments in self.routes.items()
+                if panel in assignments and key != excluding}
+
+    def draw_plots(self, force=False):
+        if not self.charts.isVisible() or (self.pause.isChecked() and not force):
             return
         now = time.monotonic()
         span = int(self.duration.currentText())
-        for number, (_,canvas) in self.panels.items():
+        since = now - span
+        for number, (_, canvas, x_field, _) in self.panels.items():
             fig = canvas.figure
             fig.clear()
             base = fig.add_subplot(111)
             axes = {1:base}
+            x_key = x_field.currentData()
+            x_samples = tuple(self.history.get(x_key, ()))
+            x_times = [stamp for stamp, _ in x_samples]
             count = 0
-            for key,(panel,axis) in self.routes.items():
-                if panel != number:
+            for key, assignments in self.routes.items():
+                if number not in assignments:
                     continue
+                axis = assignments[number]
                 if axis not in axes:
                     other = base.twinx()
                     other.spines['right'].set_position(('axes',1+.09*(len(axes)-1)))
                     axes[axis] = other
-                data = [(t-now,v) for t,v in self.history.get(key,()) if t >= now-span]
+                data = []
+                for stamp, value in self.history.get(key, ()):
+                    if stamp < since:
+                        continue
+                    if x_key is None:
+                        data.append((stamp - now, value))
+                    else:
+                        index = bisect_right(x_times, stamp) - 1
+                        if index >= 0 and stamp - x_times[index] <= 2.0:
+                            data.append((x_samples[index][1], value))
                 x,y = zip(*data) if data else ([],[])
-                axes[axis].plot(x,y,color=f'C{count%10}',label=' · '.join(key),linewidth=1.3)
+                axes[axis].plot(x, y, color=f'C{count%10}', label=' · '.join(key), linewidth=1.3,
+                                marker='.' if x_key is not None else None,
+                                linestyle='None' if x_key is not None else '-')
                 axes[axis].set_ylabel(f'Y{axis} ({self.units[key] or "1"})',fontsize=8)
                 count += 1
-            base.set_xlim(-span,0)
-            base.set_xlabel('Tempo (s)')
+            if x_key is None:
+                base.set_xlim(-span, 0)
+            base.set_xlabel(x_field.currentText(), fontsize=9)
+            if count == 0:
+                base.text(.5, .5, 'Escolhe uma grandeza em Y e adiciona uma série.',
+                          transform=base.transAxes, ha='center', va='center')
             base.grid(alpha=.2)
             lines = [line for a in axes.values() for line in a.lines]
             if lines:
@@ -496,7 +618,8 @@ class Instruments:
         row.addWidget(firmware)
         col.addLayout(row)
         col.addStretch()
-        self.window.tabs.addTab(page,'Consola')
+        console_tab = self.window.tabs.addTab(page, 'Consola')
+        self.window.tabs.setTabVisible(console_tab, self.window.environment == 0)
 
     def choose_file(self):
         from pathlib import Path
@@ -540,12 +663,12 @@ class Instruments:
         addr = getattr(link,'addr',None)
         endpoint = f'{addr[0]}:{addr[1]}' if addr else getattr(getattr(link,'ser',None),'port','—')
         self.identity.setText(endpoint)
-        self.put('Wi-Fi e ligação','Endereço',endpoint,now)
+        self.put('Ligação', 'Endereço', endpoint if endpoint != '—' else None, now)
         for name,queue in [('Imagens recebidas',self.image_times),('Telemetria recebida',self.state_times)]:
             while queue and now-queue[0]>2:
                 queue.popleft()
             rate = (len(queue)-1)/(queue[-1]-queue[0]) if len(queue)>1 and queue[-1]>queue[0] else 0.
-            self.put('Wi-Fi e ligação',name,rate,now)
+            self.put('Ligação', name, rate, now)
         if self.window.read_only and not self.window.factory_wifi:
             times = self.usb_sent_times
             fresh = self.window.last_rx is not None and now - self.window.last_rx <= 2
@@ -554,9 +677,9 @@ class Instruments:
             self.put('USB JSON', 'Acelerómetro', accel_rate, now)
             attitude_rx = self.window.usb_attitude_rx
             active_rate = quaternion_rate if attitude_rx is not None and now - attitude_rx <= 2 else accel_rate
-            self.put('Wi-Fi e ligação', 'Telemetria recebida', active_rate, now)
-        self.put('Wi-Fi e ligação','Tramas RX',link.n_rx,now)
-        self.put('Wi-Fi e ligação','Tramas TX',link.n_tx,now)
+            self.put('Ligação', 'Telemetria recebida', active_rate, now)
+        self.put('Ligação', 'Tramas RX', link.n_rx, now)
+        self.put('Ligação', 'Tramas TX', link.n_tx, now)
         def read(group,name):
             t,v = self.latest.get((group,name),(0,None))
             return v if now-t<=2 else None
@@ -571,8 +694,12 @@ class Instruments:
         if sounding and now>=self.next_beep:
             W.QApplication.beep()
             self.next_beep = now+1
-        self.put('Buzzer local','Modo',self.tone,now)
-        self.put('Buzzer local','Ativo','Sim' if sounding else 'Não',now)
+        if self.window.environment == 0:
+            self.put('Buzzer local', 'Modo', self.tone, now)
+            self.put('Buzzer local', 'Ativo', 'Sim' if sounding else 'Não', now)
+        if self.new_readings:
+            self.filter(self.search.text())
+            self.new_readings = False
         for key, (stamp,v) in self.latest.items():
             # Ping is intermittent. Every other live reading expires after two seconds.
             fresh = now-stamp <= (3 if key[1]=='Latência PING' else 2)
@@ -611,8 +738,8 @@ class Instruments:
             return '—' if val is None else f'{val:.1f} {unit}'
         self.window.instrument_status.setText('  ·  '.join([
             'Ligado' if live else 'A aguardar telemetria',
-            number('Bateria','Tensão recebida','V'),number('Wi-Fi e ligação','Telemetria recebida','Hz'),
-            number('Wi-Fi e ligação','Latência PING','ms'),str(read('Controlo','Modo atual') or '—')]))
+            number('Bateria','Tensão recebida','V'),number('Ligação','Telemetria recebida','Hz'),
+            number('Ligação','Latência PING','ms'),str(read('Controlo','Modo atual') or '—')]))
         q = [read('Atitude','Quaternion '+c) for c in 'wxyz']
         self.window.quat_label.setText('q [w, x, y, z]   '+(' / '.join(f'{v:.3f}' for v in q) if all(v is not None for v in q) else '—'))
         self.draw_plots()

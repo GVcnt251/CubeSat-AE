@@ -4,14 +4,14 @@ Abrir `INICIAR_GROUNDSTATION.bat` na raiz do projeto.
 
 Na aba Operação, a secção Sessão reúne:
 
-- **Ambiente:** Simulação. A opção CubeSat real está preparada visualmente,
-  mas desativada até à integração de hardware pela equipa responsável.
+- **Ambiente:** Simulação ou CubeSat por Wi-Fi.
 - **Origem do vídeo:** Simulação (alvo virtual) ou Webcam (alvo real).
   Trocar de origem fecha a sessão atual e inicia outra, incluindo calibração.
   O cubo e as rodas continuam simulados quando se usa a webcam.
-- **Cor do alvo:** botão Ponto preto / Ponto branco. É apenas uma seleção
-  visual para futura integração; não envia comandos nem altera a deteção.
-  O detetor atual continua a procurar um ponto preto.
+
+A ligação USB pode ser iniciada pela linha de comandos com `--serial`.
+
+Nos gráficos, cada grandeza fica disponível nos seletores de eixo após a primeira leitura numérica da sessão.
 
 Os atalhos anteriores continuam disponíveis e usam o mesmo lançador:
 `INICIAR_SIMULACAO.bat` e `INICIAR_WEBCAM.bat`.
